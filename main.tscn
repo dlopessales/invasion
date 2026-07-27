@@ -1,0 +1,37 @@
+[gd_scene format=3 uid="uid://blw6506bsycs"]
+
+[ext_resource type="Script" uid="uid://cnafw40xha5n5" path="res://scripts/game_client.gd" id="1_ig7tw"]
+[ext_resource type="Script" uid="uid://bdhfenmjtlhh3" path="res://scripts/survivor_body.gd" id="2_0xm2m"]
+[ext_resource type="Script" uid="uid://b68sxwwt2ssqw" path="res://scripts/hud.gd" id="3_h2yge"]
+[ext_resource type="Script" uid="uid://dc3qr4m7ewqp8" path="res://scripts/inventory_ui.gd" id="4_1bvp3"]
+[ext_resource type="Script" uid="uid://cex3mjndtb7nw" path="res://scripts/build_ui.gd" id="5_lquwl"]
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_7dm0k"]
+size = Vector2(60, 60)
+
+[node name="Main" type="Node3D" unique_id=547419483]
+script = ExtResource("1_ig7tw")
+
+[node name="Ground" type="MeshInstance3D" parent="." unique_id=692490828]
+mesh = SubResource("PlaneMesh_7dm0k")
+
+[node name="Camera3D" type="Camera3D" parent="." unique_id=685585234]
+transform = Transform3D(0.70710677, -0.49999997, 0.49999997, 0, 0.70710677, 0.70710677, -0.70710677, -0.49999997, 0.49999997, 10, 10, 10)
+projection = 1
+size = 14.0
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=390924284]
+transform = Transform3D(0.8660254, 0.38302222, -0.32139382, 0, 0.64278764, 0.76604444, 0.5, -0.66341394, 0.5566704, 0, 0, 0)
+light_energy = 0.4
+
+[node name="Player" type="Node3D" parent="." unique_id=680867553]
+script = ExtResource("2_0xm2m")
+
+[node name="Hud" type="CanvasLayer" parent="." unique_id=366810923]
+script = ExtResource("3_h2yge")
+
+[node name="InventoryUI" type="CanvasLayer" parent="." unique_id=1137990281]
+script = ExtResource("4_1bvp3")
+
+[node name="BuildUI" type="CanvasLayer" parent="." unique_id=2040733227]
+script = ExtResource("5_lquwl")
