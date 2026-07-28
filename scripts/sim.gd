@@ -18,8 +18,20 @@ extends RefCounted
 #  LANTERNA: ligada/desligada e bateria são simulação (é recurso, e o alien vai
 #  enxergar a luz). O facho de luz em si é apresentação.
 #
-#  NOTA: as classes internas NUNCA referenciam "Sim" por nome — evita
-#  dependência cíclica no parser do Godot.
+#  NOTA: os métodos de WorldState (blocked, sight, can_see...) NUNCA
+#  referenciam "Sim" por nome — evita dependência cíclica no parser do Godot.
+#  Os Commands já referenciam ("Sim.can_craft", etc.) e isso sempre funcionou.
+#
+#  ARQUITETURA: sim.gd guarda os DADOS (WorldState e as classes que ele
+#  contém), os Commands e a criação do mundo — é a API pública, referenciada
+#  como Sim.X por todo o resto do projeto. O COMPORTAMENTO de cada tick foi
+#  extraído pra três arquivos que dependem de Sim (nunca o contrário):
+#    - sim_needs.gd   (SimNeeds)  — necessidades, sono, lanterna, sentar,
+#                                    pulo, movimento, escada
+#    - sim_combat.gd  (SimCombat) — golpe, guarda, resolução de dano,
+#                                    montagem de construção (abort_build)
+#    - sim_alien.gd   (SimAlien)  — percepção e comportamento do alien
+#  step() apenas orquestra a ordem de chamada dessas três.
 # ============================================================================
 
 
@@ -73,6 +85,13 @@ const JUMP_FATIGUE_LIMIT := 90.0
 const JUMP_HEIGHT := 0.85            # altura visual do arco, em metros
 const JUMP_SPEED_MULT := 1.15        # leve impulso à frente
 
+# --- andares ---
+# Já foram DISCRETOS (índice inteiro, teleporte na escada). Agora `level` é só
+# o andar mais próximo (filtra parede/item/luz); a altura de verdade é
+# `height`, contínua, subindo suavemente ao longo da escada — ver
+# WorldState.stair_progress() e SimNeeds.update_vertical().
+const FLOOR_HEIGHT := 2.8       # altura visual de um andar
+
 # --- construção ---
 const BUILD_REACH := 3.5              # até onde dá pra posicionar
 const BUILD_MIN_SELF := 0.9           # não construir em cima dos próprios pés
@@ -107,61 +126,25 @@ const ALIEN_ATTACK_RECOVER := 4      # vulnerável depois de errar ou acertar
 const ALIEN_ATTACK_COOLDOWN := 9
 const ALIEN_WAKE_RANGE := 6.5        # dormir com ele por perto: você acorda
 
+# --- andares (altura contínua) ---
+# Tolerância vertical pra visão/ruído/combate "se alcançarem" entre andares.
+# Bem menor que FLOOR_HEIGHT (2.8): longe da escada a diferença de altura
+# entre andares é sempre 2.8, então esta checagem nunca passa — só no meio
+# da escada, onde a altura interpola suavemente, é que ela se torna válida.
+const VERTICAL_REACH := 1.6
 
-const TRAITS := {
-	"glutao": {
-		"label": "Glutão",
-		"desc": "Come muito. Fome sobe 50% mais rápido.",
-		"hunger_rate": 1.5,
-	},
-	"metabolismo_lento": {
-		"label": "Metabolismo lento",
-		"desc": "Aguenta mais tempo sem comer.",
-		"hunger_rate": 0.7,
-	},
-	"resistente": {
-		"label": "Resistente",
-		"desc": "Cansa devagar, mas anda mais lento.",
-		"fatigue_rate": 0.6,
-		"speed": 0.85,
-	},
-	"veloz": {
-		"label": "Veloz",
-		"desc": "Anda rápido, mas cansa fácil.",
-		"speed": 1.3,
-		"fatigue_rate": 1.4,
-	},
-	"sedento": {
-		"label": "Sedento",
-		"desc": "Precisa de água com frequência.",
-		"thirst_rate": 1.4,
-	},
-	"fumante": {
-		"label": "Fumante",
-		"desc": "Cansa muito mais rápido ao correr.",
-		"fatigue_rate": 1.5,
-	},
-	"sono_leve": {
-		"label": "Sono leve",
-		"desc": "Descansa mal. Recupera menos ao dormir.",
-		"sleep_recovery": 0.65,
-	},
-	"pedra": {
-		"label": "Dorme como pedra",
-		"desc": "Recupera muito bem ao dormir.",
-		"sleep_recovery": 1.4,
-	},
-	"burro_de_carga": {
-		"label": "Burro de carga",
-		"desc": "Carrega bem mais peso.",
-		"carry": 1.6,
-	},
-	"olhos_de_gato": {
-		"label": "Olhos de gato",
-		"desc": "Vê melhor no escuro. Precisa menos da lanterna.",
-		"night_vision": 1.0,
-	},
-}
+# --- queda ---
+# Só existe uma forma de cair: pular por uma JANELA ABERTA do 2º andar
+# (blocked_for_player deixa passar do lado de fora da laje SE estiver no ar
+# — fora isso, on_slab() bloqueia sempre, é a mesma regra de "não sai da
+# beirada sozinho" de antes). Uma vez fora da laje, cai de verdade: altura
+# decresce com aceleração, sem depender de x/z como a escada.
+# g real (9.8 m/s²) daria 0.098/tick — jogado, isso ainda parece devagar
+# (mundo real não tem "peso de jogo"). Exagerado bem além do real de propósito,
+# pra cair ser rápido/brusco na tela: ~2.8m (2º andar) em poucos ticks.
+const FALL_GRAVITY := 0.5         # m/tick², acelera a queda
+const FALL_SAFE_HEIGHT := 1.0     # cair até aqui não machuca (é ~o pulo)
+const FALL_DAMAGE_PER_METER := 18.0
 
 
 # ----------------------------------------------------------------------------
@@ -268,16 +251,12 @@ const STRUCTURES = {
 }
 
 
-class SurvivorConfig:
-	var display_name := "Sobrevivente"
-	var traits: Array = []
-
-
 class Item:
 	var kind := ""
 	var label := ""
 	var x := 0.0
 	var z := 0.0
+	var level := 0
 	var taken := false
 	var weight := 0.5
 	var hunger_delta := 0.0
@@ -297,12 +276,18 @@ class Item:
 
 
 class Survivor:
-	var display_name := "Sobrevivente"
-
 	# --- posição e orientação ---
 	var x := 0.0
 	var z := 0.0
+	var level := 0             # andar MAIS PRÓXIMO (só filtra parede/item/luz)
+	var height := 0.0          # altura real e contínua — ver WorldState.stair_progress()
 	var facing := 0.0
+
+	# --- queda (janela do 2º andar) ---
+	var falling := false
+	var fall_speed := 0.0      # m/tick, acelera com FALL_GRAVITY
+	var fall_from := 0.0       # altura de onde começou, pra calcular o dano
+	var knocked_down := false  # caiu no chão machucado; levanta ao tentar andar
 
 	# --- movimento (unidades por tick) ---
 	var vx := 0.0
@@ -313,7 +298,7 @@ class Survivor:
 	var sprinting := false
 
 	var max_speed := 0.16
-	var sprint_mult := 1.9
+	var sprint_mult := 2.1
 	var accel := 0.075
 	var decel := 0.095
 
@@ -371,6 +356,7 @@ class Survivor:
 	var build_z := 0.0
 	var build_ticks := 0
 	var build_total := 0
+	var build_level := 0
 
 	func building() -> bool:
 		return build_kind != ""
@@ -415,11 +401,14 @@ class Survivor:
 class Alien:
 	var x := 0.0
 	var z := 0.0
+	var level := 0             # andar MAIS PRÓXIMO (ver WorldState.stair_progress)
+	var height := 0.0          # altura real e contínua — igual ao Survivor
 	var facing := 0.0
 
 	# posição no tick anterior — o cliente interpola com isto
 	var prev_x := 0.0
 	var prev_z := 0.0
+	var prev_height := 0.0
 
 	var alive := true
 	var health := 60.0
@@ -483,6 +472,7 @@ class Structure:
 	var label := ""
 	var x := 0.0
 	var z := 0.0
+	var level := 0
 	var light_range := 0.0
 	var radius := 0.4
 	var lit := true
@@ -494,20 +484,81 @@ class Wall:
 	var w: float
 	var d: float
 	var low := false      # obstáculo baixo: pode ser transposto pulando
+	var level := 0
 
 	func _init(p_x: float, p_z: float, p_w: float, p_d: float,
-			p_low: bool = false) -> void:
+			p_low: bool = false, p_level: int = 0) -> void:
 		x = p_x
 		z = p_z
 		w = p_w
 		d = p_d
 		low = p_low
+		level = p_level
+
+
+# Porta ou janela: geometria igual a uma Wall, mas ALTERNÁVEL. Fechada,
+# bloqueia movimento e linha de visão/som exatamente como uma parede de
+# verdade; aberta, some por completo — sem meio-termo (nada de "vidro
+# transparente que bloqueia visão", ficaria confuso). É por isso que dá pra
+# usar como abrigo: fechar uma porta atrás de si barra o alien de verdade.
+class Opening:
+	var kind := "door"       # "door" | "window" — só muda a aparência
+	var x: float
+	var z: float
+	var w: float
+	var d: float
+	var level := 0
+	var open := false
+
+	func _init(p_x: float, p_z: float, p_w: float, p_d: float,
+			p_kind: String = "door", p_open: bool = false,
+			p_level: int = 0) -> void:
+		x = p_x
+		z = p_z
+		w = p_w
+		d = p_d
+		kind = p_kind
+		open = p_open
+		level = p_level
+
+
+# Piso de um andar. O térreo usa o Ground da cena; os andares acima precisam
+# de laje, senão dá pra ver o vácuo por baixo.
+class Slab:
+	var x: float
+	var z: float
+	var w: float
+	var d: float
+	var level: int
+
+	func _init(p_x: float, p_z: float, p_w: float, p_d: float,
+			p_level: int) -> void:
+		x = p_x
+		z = p_z
+		w = p_w
+		d = p_d
+		level = p_level
 
 
 class WorldState:
 	const TICKS_PER_DAY := 6000
 	const PLAYER_RADIUS := 0.30
 	const REACH := 1.10
+	const DOOR_REACH := 1.6
+
+	# Geometria física da escada, DUPLICADA de Sim.STAIR_X/Z/W/D — métodos de
+	# WorldState nunca referenciam "Sim" por nome (ver nota no topo do
+	# arquivo), então stair_progress() não pode ler as constantes de fora.
+	# Se a escada mudar de lugar, mudar as duas.
+	const STAIR_X := -4.7
+	const STAIR_Z := 0.0
+	const STAIR_W := 1.1
+	const STAIR_D := 4.0
+
+	const BASEMENT_STAIR_X := 1.0
+	const BASEMENT_STAIR_Z := 0.5
+	const BASEMENT_STAIR_W := 1.1
+	const BASEMENT_STAIR_D := 3.0
 
 	# --- campo de visão do JOGADOR ---
 	# Estava no cliente enquanto era só efeito visual. Virou JOGABILIDADE
@@ -527,6 +578,8 @@ class WorldState:
 	var tick := 0
 	var player := Survivor.new()
 	var walls: Array = []
+	var slabs: Array = []
+	var openings: Array = []
 	var items: Array = []
 	var aliens: Array = []
 	var trees: Array = []
@@ -573,21 +626,62 @@ class WorldState:
 	func is_night() -> bool:
 		return daylight() < 0.25
 
-	func blocked(px: float, pz: float) -> bool:
-		return blocked_r(px, pz, PLAYER_RADIUS)
+	func blocked(px: float, pz: float, level: int = 0) -> bool:
+		return blocked_r(px, pz, PLAYER_RADIUS, level)
+
+	# Corrimão da escada: barra os dois lados ao longo de toda a corrida, pra
+	# só dar pra entrar/sair pelas pontas (primeiro e último degrau) — nunca
+	# pelo lado. É o que impede "pular" pro andar de cima entrando de
+	# qualquer altura. Independe de `level`: a escada é uma estrutura só,
+	# física, que atravessa os dois andares.
+	const STAIR_RAIL_THICKNESS := 0.15
+
+	# Extraído pra ser reaproveitado pelas DUAS escadas (subida e a do
+	# subsolo) — mesma regra física, geometria diferente.
+	func _rail_blocked_in(px: float, pz: float, r: float,
+			sx: float, sz: float, sw: float, sd: float) -> bool:
+		if pz < sz or pz > sz + sd:
+			return false
+		for rx in [sx - STAIR_RAIL_THICKNESS, sx + sw]:
+			var cx: float = clampf(px, rx, rx + STAIR_RAIL_THICKNESS)
+			var cz: float = clampf(pz, sz, sz + sd)
+			var ddx: float = px - cx
+			var ddz: float = pz - cz
+			if ddx * ddx + ddz * ddz < r * r:
+				return true
+		return false
+
+	func _stair_rail_blocked(px: float, pz: float, r: float) -> bool:
+		return _rail_blocked_in(px, pz, r, STAIR_X, STAIR_Z, STAIR_W, STAIR_D) \
+			or _rail_blocked_in(px, pz, r, BASEMENT_STAIR_X, BASEMENT_STAIR_Z,
+				BASEMENT_STAIR_W, BASEMENT_STAIR_D)
 
 	# No ar, obstáculos BAIXOS não bloqueiam — é isso que transforma o pulo
 	# em atalho em vez de mobilidade genérica.
-	func blocked_for_player(px: float, pz: float, airborne: bool) -> bool:
-		# árvore não se pula
-		for t in trees:
-			var tdx: float = px - t.x
-			var tdz: float = pz - t.z
-			var rr: float = PLAYER_RADIUS + t.radius
-			if tdx * tdx + tdz * tdz < rr * rr:
-				return true
+	func blocked_for_player(px: float, pz: float, airborne: bool,
+			level: int = 0) -> bool:
+		if _stair_rail_blocked(px, pz, PLAYER_RADIUS):
+			return true
+
+		# árvores existem só no térreo, e não se pulam
+		if level == 0:
+			for t in trees:
+				var tdx: float = px - t.x
+				var tdz: float = pz - t.z
+				var rr: float = PLAYER_RADIUS + t.radius
+				if tdx * tdx + tdz * tdz < rr * rr:
+					return true
+
+		# Fora da laje de um andar de cima não dá pra andar — EXCETO no ar:
+		# é assim que dá pra pular por uma janela aberta e cair de verdade
+		# (ver SimNeeds.update_vertical, que detecta "fora da laje" e liga
+		# p.falling). De pé, a beirada continua intransponível como sempre.
+		if level > 0 and not on_slab(px, pz, level) and not airborne:
+			return true
 
 		for wall in walls:
+			if wall.level != level:
+				continue
 			if airborne and wall.low:
 				continue
 			var cx: float = clampf(px, wall.x, wall.x + wall.w)
@@ -596,26 +690,91 @@ class WorldState:
 			var ddz: float = pz - cz
 			if ddx * ddx + ddz * ddz < PLAYER_RADIUS * PLAYER_RADIUS:
 				return true
+
+		# porta/janela FECHADA bloqueia igual a uma parede; aberta, some
+		for o in openings:
+			if o.open or o.level != level:
+				continue
+			var ocx: float = clampf(px, o.x, o.x + o.w)
+			var ocz: float = clampf(pz, o.z, o.z + o.d)
+			var oddx: float = px - ocx
+			var oddz: float = pz - ocz
+			if oddx * oddx + oddz * oddz < PLAYER_RADIUS * PLAYER_RADIUS:
+				return true
 		return false
 
-	func blocked_r(px: float, pz: float, r: float) -> bool:
-		for t in trees:
-			var ddx: float = px - t.x
-			var ddz: float = pz - t.z
-			var rr: float = r + t.radius
-			if ddx * ddx + ddz * ddz < rr * rr:
-				return true
+	func blocked_r(px: float, pz: float, r: float, level: int = 0) -> bool:
+		if _stair_rail_blocked(px, pz, r):
+			return true
+
+		if level == 0:
+			for t in trees:
+				var ddx: float = px - t.x
+				var ddz: float = pz - t.z
+				var rr: float = r + t.radius
+				if ddx * ddx + ddz * ddz < rr * rr:
+					return true
+
+		if level > 0 and not on_slab(px, pz, level):
+			return true
 
 		for wall in walls:
+			if wall.level != level:
+				continue
 			var cx: float = clampf(px, wall.x, wall.x + wall.w)
 			var cz: float = clampf(pz, wall.z, wall.z + wall.d)
 			var ddx: float = px - cx
 			var ddz: float = pz - cz
 			if ddx * ddx + ddz * ddz < r * r:
 				return true
+
+		for o in openings:
+			if o.open or o.level != level:
+				continue
+			var ocx: float = clampf(px, o.x, o.x + o.w)
+			var ocz: float = clampf(pz, o.z, o.z + o.d)
+			var oddx: float = px - ocx
+			var oddz: float = pz - ocz
+			if oddx * oddx + oddz * oddz < r * r:
+				return true
 		return false
 
-	# Segmento contra círculo — usado pelos troncos.
+	# Existe piso neste ponto, neste andar? Fora da laje não se anda —
+	# exceto no vão da escada, que É piso (a rampa), só que sem Slab próprio.
+	func on_slab(px: float, pz: float, level: int) -> bool:
+		if level <= 0:
+			return true
+		if stair_progress(px, pz) >= 0.0:
+			return true
+		for sl in slabs:
+			if sl.level != level:
+				continue
+			if px >= sl.x and px <= sl.x + sl.w \
+					and pz >= sl.z and pz <= sl.z + sl.d:
+				return true
+		return false
+
+	# 0.0..1.0 conforme a posição avança ao longo da escada (norte->sul),
+	# ou -1.0 se (px, pz) está fora do retângulo físico dela. É a fonte de
+	# verdade da altura contínua: SimNeeds.update_vertical usa isto pra
+	# levantar o jogador/alien suavemente em vez de teleportar por andar.
+	func stair_progress(px: float, pz: float) -> float:
+		if px < STAIR_X or px > STAIR_X + STAIR_W:
+			return -1.0
+		if pz < STAIR_Z or pz > STAIR_Z + STAIR_D:
+			return -1.0
+		return clampf((pz - STAIR_Z) / STAIR_D, 0.0, 1.0)
+
+	# Mesma ideia, pra escada de DESCIDA ao subsolo: 0.0 no térreo, 1.0 no
+	# fundo. SimNeeds.update_vertical usa o sinal (negativo) pra saber que é
+	# descida, não subida.
+	func basement_stair_progress(px: float, pz: float) -> float:
+		if px < BASEMENT_STAIR_X or px > BASEMENT_STAIR_X + BASEMENT_STAIR_W:
+			return -1.0
+		if pz < BASEMENT_STAIR_Z or pz > BASEMENT_STAIR_Z + BASEMENT_STAIR_D:
+			return -1.0
+		return clampf((pz - BASEMENT_STAIR_Z) / BASEMENT_STAIR_D, 0.0, 1.0)
+
 	func seg_hits_circle(x1: float, z1: float, x2: float, z2: float,
 			cx: float, cz: float, r: float) -> bool:
 		var dx: float = x2 - x1
@@ -633,48 +792,64 @@ class WorldState:
 	# Existe obstáculo entre os dois pontos? É isto que faz se esconder
 	# funcionar — para o jogador E para o alien.
 	# Método dos slabs para paredes, círculo para troncos.
-	func line_blocked(x1: float, z1: float, x2: float, z2: float) -> bool:
-		for t in trees:
-			if seg_hits_circle(x1, z1, x2, z2, t.x, t.z, t.radius):
-				return true
+	# Segmento contra caixa alinhada aos eixos (método dos slabs). Extraído
+	# pra ser reaproveitado tanto por paredes quanto por portas/janelas
+	# fechadas — mesma geometria, mesmo teste.
+	func _seg_hits_box(x1: float, z1: float, dx: float, dz: float,
+			minx: float, maxx: float, minz: float, maxz: float) -> bool:
+		var t0 := 0.0
+		var t1 := 1.0
+
+		if absf(dx) < 0.00001:
+			if x1 < minx or x1 > maxx:
+				return false
+		else:
+			var ta: float = (minx - x1) / dx
+			var tb: float = (maxx - x1) / dx
+			t0 = maxf(t0, minf(ta, tb))
+			t1 = minf(t1, maxf(ta, tb))
+			if t0 > t1:
+				return false
+
+		if absf(dz) < 0.00001:
+			if z1 < minz or z1 > maxz:
+				return false
+		else:
+			var ta2: float = (minz - z1) / dz
+			var tb2: float = (maxz - z1) / dz
+			t0 = maxf(t0, minf(ta2, tb2))
+			t1 = minf(t1, maxf(ta2, tb2))
+			if t0 > t1:
+				return false
+
+		return true
+
+	func line_blocked(x1: float, z1: float, x2: float, z2: float,
+			level: int = 0) -> bool:
+		if level == 0:
+			for t in trees:
+				if seg_hits_circle(x1, z1, x2, z2, t.x, t.z, t.radius):
+					return true
 
 		var dx := x2 - x1
 		var dz := z2 - z1
 
 		for wall in walls:
-			var minx: float = wall.x
-			var maxx: float = wall.x + wall.w
-			var minz: float = wall.z
-			var maxz: float = wall.z + wall.d
+			# obstáculo BAIXO (parapeito, mureta) não esconde de quem olha por
+			# cima — só barra andar. Sem isto, o parapeito da janela cegaria
+			# a visão pra sempre, com a folha aberta ou não.
+			if wall.low or wall.level != level:
+				continue
+			if _seg_hits_box(x1, z1, dx, dz, wall.x, wall.x + wall.w,
+					wall.z, wall.z + wall.d):
+				return true
 
-			var t0 := 0.0
-			var t1 := 1.0
-			var hit := true
-
-			if absf(dx) < 0.00001:
-				if x1 < minx or x1 > maxx:
-					hit = false
-			else:
-				var ta: float = (minx - x1) / dx
-				var tb: float = (maxx - x1) / dx
-				t0 = maxf(t0, minf(ta, tb))
-				t1 = minf(t1, maxf(ta, tb))
-				if t0 > t1:
-					hit = false
-
-			if hit:
-				if absf(dz) < 0.00001:
-					if z1 < minz or z1 > maxz:
-						hit = false
-				else:
-					var ta2: float = (minz - z1) / dz
-					var tb2: float = (maxz - z1) / dz
-					t0 = maxf(t0, minf(ta2, tb2))
-					t1 = minf(t1, maxf(ta2, tb2))
-					if t0 > t1:
-						hit = false
-
-			if hit:
+		# porta/janela FECHADA bloqueia a visão/som igual a uma parede
+		for o in openings:
+			if o.open or o.level != level:
+				continue
+			if _seg_hits_box(x1, z1, dx, dz, o.x, o.x + o.w,
+					o.z, o.z + o.d):
 				return true
 
 		return false
@@ -690,7 +865,7 @@ class WorldState:
 			night_half = SIGHT_HALF_CONE_NIGHT
 
 			# perto de uma fogueira você enxerga em volta sem gastar pilha
-			if lit_by_structure(p.x, p.z):
+			if lit_by_structure(p.x, p.z, p.level):
 				night_range = maxf(night_range, 9.0)
 				night_half = maxf(night_half, SIGHT_HALF_CONE_DAY)
 
@@ -706,7 +881,7 @@ class WorldState:
 		var ddz: float = tz - p.z
 		var dist: float = sqrt(ddx * ddx + ddz * ddz)
 
-		if line_blocked(p.x, p.z, tx, tz):
+		if line_blocked(p.x, p.z, tx, tz, p.level):
 			return false
 
 		# periférica: o que está encostado em você, você percebe
@@ -722,9 +897,11 @@ class WorldState:
 
 	# Está dentro do alcance de luz de alguma construção acesa?
 	# O alien usa isto: fogueira ilumina, mas te entrega.
-	func lit_by_structure(px: float, pz: float) -> bool:
+	func lit_by_structure(px: float, pz: float, level: int = 0) -> bool:
 		for st in structures:
 			if not st.lit or st.light_range <= 0.0:
+				continue
+			if st.level != level:
 				continue
 			var ddx: float = st.x - px
 			var ddz: float = st.z - pz
@@ -732,15 +909,35 @@ class WorldState:
 				return true
 		return false
 
-	func nearest_item(px: float, pz: float) -> int:
+	func nearest_item(px: float, pz: float, level: int = 0) -> int:
 		var best := -1
 		var best_dist := REACH * REACH
 		for i in items.size():
 			var it = items[i]
-			if it.taken:
+			if it.taken or it.level != level:
 				continue
 			var ddx: float = it.x - px
 			var ddz: float = it.z - pz
+			var d2: float = ddx * ddx + ddz * ddz
+			if d2 <= best_dist:
+				best_dist = d2
+				best = i
+		return best
+
+	# Porta/janela ao alcance de "E". Mesma lógica de nearest_item — ponto
+	# mais próximo do RETÂNGULO (clamp), não do centro, senão uma porta larga
+	# só responderia bem parado exatamente no meio dela.
+	func nearest_opening(px: float, pz: float, level: int = 0) -> int:
+		var best := -1
+		var best_dist := DOOR_REACH * DOOR_REACH
+		for i in openings.size():
+			var o = openings[i]
+			if o.level != level:
+				continue
+			var cx: float = clampf(px, o.x, o.x + o.w)
+			var cz: float = clampf(pz, o.z, o.z + o.d)
+			var ddx: float = px - cx
+			var ddz: float = pz - cz
 			var d2: float = ddx * ddx + ddz * ddz
 			if d2 <= best_dist:
 				best_dist = d2
@@ -769,6 +966,11 @@ class MoveCommand:
 		# andar levanta na hora — diferente do sono, que precisa da tecla
 		if p.sitting:
 			p.sitting = false
+			p.last_message = "levantou"
+
+		# idem pra quem caiu machucado: só levanta quando tenta andar de novo
+		if p.knocked_down:
+			p.knocked_down = false
 			p.last_message = "levantou"
 
 		p.input_x = dx
@@ -895,6 +1097,7 @@ class StartBuildCommand:
 		p.build_kind = key
 		p.build_x = x
 		p.build_z = z
+		p.build_level = p.level
 		p.build_total = int(def.get("build_ticks", 30))
 		p.build_ticks = p.build_total
 		p.pending_build = ""
@@ -908,7 +1111,7 @@ class CancelBuildCommand:
 		var p = s.player
 		p.pending_build = ""
 		if p.building():
-			Sim.abort_build(p, "cancelou a montagem")
+			SimCombat.abort_build(p, "cancelou a montagem")
 
 
 class ToggleSitCommand:
@@ -922,7 +1125,7 @@ class ToggleSitCommand:
 			p.last_message = "levantou"
 			return
 
-		if p.airborne() or p.attack_state != "":
+		if p.airborne() or p.attack_state != "" or p.knocked_down:
 			return
 
 		p.vx = 0.0
@@ -935,7 +1138,7 @@ class ToggleSitCommand:
 class JumpCommand:
 	func apply(s) -> void:
 		var p = s.player
-		if not p.alive or p.sleeping:
+		if not p.alive or p.sleeping or p.knocked_down:
 			return
 		if p.sitting:
 			p.sitting = false
@@ -968,13 +1171,36 @@ class AimCommand:
 		p.aim = angle
 
 
+# "E": um botão só faz as duas coisas — abrir/fechar porta ou pegar item. A
+# decisão mora AQUI (não no cliente): porta/janela ao alcance tem prioridade
+# sobre pegar item. Fechar uma porta atrás de si vira abrigo de verdade,
+# porque bloqueia movimento/visão/som igual a uma parede — o alien esbarra
+# nela como em qualquer coisa sólida.
+class InteractCommand:
+	func apply(s) -> void:
+		var p = s.player
+		if not p.alive or p.sleeping or p.knocked_down:
+			return
+
+		var oi: int = s.nearest_opening(p.x, p.z, p.level)
+		if oi >= 0:
+			var o = s.openings[oi]
+			o.open = not o.open
+			var verb: String = "abriu" if o.open else "fechou"
+			var noun: String = "a porta" if o.kind == "door" else "a janela"
+			p.last_message = verb + " " + noun
+			return
+
+		Sim.PickUpCommand.new().apply(s)
+
+
 class PickUpCommand:
 	func apply(s) -> void:
 		var p = s.player
 		if not p.alive or p.sleeping:
 			return
 
-		var idx: int = s.nearest_item(p.x, p.z)
+		var idx: int = s.nearest_item(p.x, p.z, p.level)
 		if idx < 0:
 			p.last_message = "nada por aqui"
 			return
@@ -1046,6 +1272,7 @@ class DropCommand:
 		var it = p.inventory[slot]
 		it.x = p.x
 		it.z = p.z
+		it.level = p.level
 		it.taken = false
 		p.inventory.remove_at(slot)
 		p.last_message = "soltou " + it.label
@@ -1117,15 +1344,17 @@ static func can_place(s, p: Survivor, kind: String, x: float, z: float) -> bool:
 		return false
 
 	# espaço livre: paredes e troncos
-	if s.blocked_r(x, z, radius):
+	if s.blocked_r(x, z, radius, p.level):
 		return false
 
 	# não plantar do outro lado de uma parede
-	if s.line_blocked(p.x, p.z, x, z):
+	if s.line_blocked(p.x, p.z, x, z, p.level):
 		return false
 
 	# longe de outras construções
 	for st in s.structures:
+		if st.level != p.level:
+			continue
 		var sdx: float = x - st.x
 		var sdz: float = z - st.z
 		var minimum: float = BUILD_MIN_SPACING + radius + st.radius
@@ -1135,13 +1364,15 @@ static func can_place(s, p: Survivor, kind: String, x: float, z: float) -> bool:
 	return true
 
 
-static func make_structure(kind: String, x: float, z: float) -> Structure:
+static func make_structure(kind: String, x: float, z: float,
+		level: int = 0) -> Structure:
 	var st := Structure.new()
 	var def: Dictionary = STRUCTURES[kind]
 	st.kind = kind
 	st.label = def["label"]
 	st.x = x
 	st.z = z
+	st.level = level
 	st.light_range = float(def.get("light_range", 0.0))
 	st.radius = float(def.get("radius", 0.4))
 	return st
@@ -1150,13 +1381,15 @@ static func make_structure(kind: String, x: float, z: float) -> Structure:
 # ----------------------------------------------------------------------------
 #  CRIAÇÃO DO MUNDO
 # ----------------------------------------------------------------------------
-static func make_item(kind: String, x: float, z: float) -> Item:
+static func make_item(kind: String, x: float, z: float,
+		level: int = 0) -> Item:
 	var it := Item.new()
 	var def: Dictionary = ITEMS[kind]
 	it.kind = kind
 	it.label = def["label"]
 	it.x = x
 	it.z = z
+	it.level = level
 	it.weight = float(def.get("weight", 0.5))
 	it.hunger_delta = float(def.get("hunger", 0.0))
 	it.thirst_delta = float(def.get("thirst", 0.0))
@@ -1176,23 +1409,9 @@ static func make_item(kind: String, x: float, z: float) -> Item:
 	return it
 
 
-static func make_world(config: SurvivorConfig) -> WorldState:
+static func make_world() -> WorldState:
 	var s := WorldState.new()
 	var p := s.player
-
-	p.display_name = config.display_name
-
-	for key in config.traits:
-		if not TRAITS.has(key):
-			continue
-		var t: Dictionary = TRAITS[key]
-		p.hunger_rate     *= float(t.get("hunger_rate", 1.0))
-		p.thirst_rate     *= float(t.get("thirst_rate", 1.0))
-		p.fatigue_rate    *= float(t.get("fatigue_rate", 1.0))
-		p.max_speed       *= float(t.get("speed", 1.0))
-		p.sleep_recovery  *= float(t.get("sleep_recovery", 1.0))
-		p.max_carry       *= float(t.get("carry", 1.0))
-		p.night_vision    += float(t.get("night_vision", 0.0))
 
 	# começa no fim da tarde: dá tempo de se orientar antes de escurecer
 	s.tick = int(WorldState.TICKS_PER_DAY * (16.0 / 24.0))
@@ -1201,6 +1420,9 @@ static func make_world(config: SurvivorConfig) -> WorldState:
 
 	s.trees = _grow_forest()
 	s.walls = _build_room()
+	s.walls.append_array(_build_basement())
+	s.slabs = _build_slabs()
+	s.openings = _build_openings()
 	s.items = _scatter_items()
 	s.aliens = _spawn_aliens()
 	return s
@@ -1257,19 +1479,160 @@ static func _grow_forest() -> Array:
 	return out
 
 
+# --- geometria da casa (dois andares) ---
+# Vão de x -6..6 e z -5..5 (interior -5.7..5.7 e -4.7..4.7).
+#
+# A escada CORRE ao longo de +Z, subindo do centro do cômodo (pé perto do
+# spawn, z=0) para o sul. 2.8 de subida em 4.0 de corrida dá ~35 graus —
+# inclinação de escada de verdade. Afastada das paredes: 1.0m da oeste, 0.7m
+# da sul (topo). Invertida nos dois eixos (era leste, norte->sul a partir de
+# x=3.6/z=-4.0) — lado oeste e pé perto do spawn, pra facilitar teste.
+const STAIR_X := -4.7
+const STAIR_Z := 0.0
+const STAIR_W := 1.1
+const STAIR_D := 4.0            # corrida
+
+# "Bocas" da escada, usadas pelo alien (SimAlien) como waypoint intermediário
+# quando ele persegue alguém que está no outro andar: primeiro anda até a
+# boca do seu andar, depois entra na escada e sobe/desce que nem o jogador —
+# sem isso, ele tentaria andar em linha reta contra a parede.
+const STAIR_ENTRY_BOTTOM := Vector2(STAIR_X + STAIR_W * 0.5, STAIR_Z + 0.15)
+const STAIR_ENTRY_TOP := Vector2(STAIR_X + STAIR_W * 0.5, STAIR_Z + STAIR_D - 0.15)
+
+# --- subsolo (porão) ---
+# Escada separada, DESCENDO do térreo (mesma física da de subir: corrimão
+# nos dois lados, só entra/sai pelas pontas — ver WorldState._rail_blocked_in
+# e basement_stair_progress). Fica num canto livre do térreo, longe da
+# escada de subida e das janelas/porta. level = -1 é o subsolo; por enquanto
+# um cômodo pequeno só, sem porta nem janela (ver _build_basement) — a
+# escuridão total fora dele (game_client._update_underground_lighting) é o
+# que dá a sensação de "só enxergo o cômodo que estou".
+const BASEMENT_STAIR_X := 1.0
+const BASEMENT_STAIR_Z := 0.5
+const BASEMENT_STAIR_W := 1.1
+const BASEMENT_STAIR_D := 3.0
+
+# Perímetro do cômodo em si — o cliente usa pra desenhar o piso
+# (game_client._build_basement_floor), sem duplicar os números soltos que
+# _build_basement() já usa pras paredes.
+const BASEMENT_X := -1.5
+const BASEMENT_Z := 0.0
+const BASEMENT_W := 6.0
+const BASEMENT_D := 6.0
+
 static func _build_room() -> Array:
 	var t := 0.3
-	return [
-		Wall.new(-6.0, -5.0, 12.0, t),        # norte
-		Wall.new(-6.0, -5.0, t, 10.0),        # oeste
-		Wall.new(6.0 - t, -5.0, t, 10.0),     # leste
-		Wall.new(-6.0, 5.0 - t, 4.5, t),      # sul (esquerda)
-		Wall.new(1.5, 5.0 - t, 4.5, t),       # sul (direita) -> porta no meio
-	]
+	var out: Array = []
+	var door_w := 1.2       # porta de verdade, não mais o vão de 3m inteiro
+	var door_half := door_w * 0.5
+	var win_w := 1.5        # mesma largura de vão pras três janelas
+	var win_half := win_w * 0.5
+
+	# ---------------- térreo ----------------
+	# Toda parede com janela segue o mesmo padrão: partida em três, o meio é
+	# um muro BAIXO (parapeito, sempre sólido, pulável) — a folha alternável
+	# de cada janela mora em _build_openings(), sentada em cima dele.
+	out.append(Wall.new(-6.0, -5.0, 6.0 - win_half, t))          # norte (esquerda)
+	out.append(Wall.new(-win_half, -5.0, win_w, t, true))        # norte (parapeito)
+	out.append(Wall.new(win_half, -5.0, 6.0 - win_half, t))      # norte (direita)
+
+	out.append(Wall.new(-6.0, -5.0, t, 3.5))                    # oeste (norte da janela)
+	out.append(Wall.new(-6.0, -1.5, t, 1.5, true))              # oeste (parapeito)
+	out.append(Wall.new(-6.0, 0.0, t, 5.0))                     # oeste (sul da janela)
+
+	out.append(Wall.new(6.0 - t, -5.0, t, 5.0 - win_half))              # leste (norte)
+	out.append(Wall.new(6.0 - t, -win_half, t, win_w, true))            # leste (parapeito)
+	out.append(Wall.new(6.0 - t, win_half, t, 5.0 - win_half))          # leste (sul)
+
+	out.append(Wall.new(-6.0, 5.0 - t, 6.0 - door_half, t))          # sul (esquerda)
+	out.append(Wall.new(door_half, 5.0 - t, 6.0 - door_half, t))     # sul (direita) -> porta
+
+	# ---------------- 2º andar ----------------
+	# Mesmo perímetro do térreo, mesmo padrão de janela nas quatro paredes
+	# (parapeito baixo + folha em _build_openings()). SEM porta: lá em cima
+	# a única saída pra dentro de casa é a escada — mas uma janela ABERTA
+	# aqui é a única forma de CAIR pra fora (ver Sim.FALL_* / SimNeeds.step_fall).
+	out.append(Wall.new(-6.0, -5.0, 6.0 - win_half, t, false, 1))        # norte (esquerda)
+	out.append(Wall.new(-win_half, -5.0, win_w, t, true, 1))             # norte (parapeito)
+	out.append(Wall.new(win_half, -5.0, 6.0 - win_half, t, false, 1))    # norte (direita)
+
+	out.append(Wall.new(-6.0, -5.0, t, 3.5, false, 1))                  # oeste (norte da janela)
+	out.append(Wall.new(-6.0, -1.5, t, 1.5, true, 1))                   # oeste (parapeito)
+	out.append(Wall.new(-6.0, 0.0, t, 5.0, false, 1))                   # oeste (sul da janela)
+
+	out.append(Wall.new(6.0 - t, -5.0, t, 5.0 - win_half, false, 1))            # leste (norte)
+	out.append(Wall.new(6.0 - t, -win_half, t, win_w, true, 1))                 # leste (parapeito)
+	out.append(Wall.new(6.0 - t, win_half, t, 5.0 - win_half, false, 1))        # leste (sul)
+
+	out.append(Wall.new(-6.0, 5.0 - t, 6.0 - win_half, t, false, 1))        # sul (esquerda)
+	out.append(Wall.new(-win_half, 5.0 - t, win_w, t, true, 1))             # sul (parapeito)
+	out.append(Wall.new(win_half, 5.0 - t, 6.0 - win_half, t, false, 1))    # sul (direita)
+
 	# NOTA: a mecânica de obstáculo baixo continua pronta — Wall aceita
-	# low = true e blocked_for_player() já o ignora quem está no ar. Só não
-	# há instâncias no momento. Bons candidatos: cerca de fazenda, mureta,
-	# janela quebrada, tronco caído.
+	# low = true e blocked_for_player() já o ignora quem está no ar. Bons
+	# candidatos pra mais instâncias: cerca de fazenda, tronco caído.
+	return out
+
+
+# ---------------- subsolo ----------------
+# Só um cômodo pequeno, retângulo fechado sem porta nem janela — a única
+# entrada é a escada (BASEMENT_STAIR_*), que fica bem no interior, longe de
+# qualquer parede. Perímetro pequeno de propósito: mais cômodos é trabalho
+# de luz (escuridão além do que está iluminado) antes de ser trabalho de
+# parede — ver game_client._update_underground_lighting.
+static func _build_basement() -> Array:
+	var t := 0.3
+	var out: Array = []
+	out.append(Wall.new(BASEMENT_X, BASEMENT_Z, BASEMENT_W, t, false, -1))
+	out.append(Wall.new(BASEMENT_X, BASEMENT_Z + BASEMENT_D - t,
+		BASEMENT_W, t, false, -1))
+	out.append(Wall.new(BASEMENT_X, BASEMENT_Z, t, BASEMENT_D, false, -1))
+	out.append(Wall.new(BASEMENT_X + BASEMENT_W - t, BASEMENT_Z,
+		t, BASEMENT_D, false, -1))
+	return out
+
+
+# Portas e janelas: mesma geometria de uma Wall, mas alternáveis com "E"
+# (Sim.InteractCommand). Todas nascem FECHADAS — inclusive a porta agora
+# (era aberta por padrão antes dela existir de verdade como folha própria).
+# Cada janela fica só na METADE de cima do vão recortado na parede — a
+# metade de baixo é o muro baixo (parapeito) já colocado em _build_room,
+# sempre sólido.
+static func _build_openings() -> Array:
+	return [
+		Opening.new(-0.6, 5.0 - 0.3, 1.2, 0.3, "door", false, 0),
+		# térreo
+		Opening.new(-0.75, -5.0, 1.5, 0.3, "window", false, 0),
+		Opening.new(-6.0, -1.5, 0.3, 1.5, "window", false, 0),
+		Opening.new(6.0 - 0.3, -0.75, 0.3, 1.5, "window", false, 0),
+		# 2º andar — a mesma janela norte/oeste/leste do térreo, uma a mais
+		# na sul (lá embaixo é a porta). Abrir qualquer uma dá pra pular e
+		# CAIR (única forma de sair do 2º andar sem ser pela escada).
+		Opening.new(-0.75, -5.0, 1.5, 0.3, "window", false, 1),
+		Opening.new(-6.0, -1.5, 0.3, 1.5, "window", false, 1),
+		Opening.new(6.0 - 0.3, -0.75, 0.3, 1.5, "window", false, 1),
+		Opening.new(-0.75, 5.0 - 0.3, 1.5, 0.3, "window", false, 1),
+	]
+
+
+# Piso do 2º andar inteiro. Um VÃO onde fica a escada, senão o piso tampava
+# a própria escada. Quatro retângulos em volta do buraco.
+static func _build_slabs() -> Array:
+	var hx: float = STAIR_X
+	var hz: float = STAIR_Z
+	var hw: float = STAIR_W
+	var hd: float = STAIR_D
+
+	return [
+		# faixa oeste (do limite até o vão)
+		Slab.new(-6.0, -5.0, hx - (-6.0), 10.0, 1),
+		# faixa leste (do vão até o limite)
+		Slab.new(hx + hw, -5.0, 6.0 - (hx + hw), 10.0, 1),
+		# norte do vão
+		Slab.new(hx, -5.0, hw, hz - (-5.0), 1),
+		# sul do vão
+		Slab.new(hx, hz + hd, hw, 5.0 - (hz + hd), 1),
+	]
 
 
 # Nasce ATRÁS da casa (z negativo, do outro lado da parede norte, que não tem
@@ -1304,40 +1667,39 @@ static func _spawn_aliens() -> Array:
 	return [a]
 
 
+# Sem itens no chão POR ENQUANTO — pedido explícito enquanto a casa está
+# sendo trocada por assets novos. A lista antiga (com os locais testados)
+# fica comentada aqui embaixo pra não perder o trabalho de posicionamento
+# quando os itens voltarem.
 static func _scatter_items() -> Array:
-	return [
-		make_item("agua_garrafa", -4.2, -3.4),
-		make_item("agua_garrafa", 4.6, 2.8),
-		make_item("agua_lata", 1.2, -4.0),
-		make_item("lata_feijao", -3.0, 3.6),
-		make_item("lata_feijao", 5.0, -2.2),
-		make_item("lata_sardinha", -1.4, 1.0),
-		make_item("barra_cereal", 3.2, 0.4),
-		make_item("barra_cereal", -5.0, 0.8),
-		make_item("refrigerante", 0.6, 3.2),
-		make_item("pilha", -2.0, -1.6),
-		make_item("pilha", 4.0, 4.2),
-		make_item("faca", -1.0, -3.0),
-		make_item("pe_de_cabra", 2.6, -3.6),
-		make_item("bastao", -5.2, 2.4),
+	return []
 
-		# materiais de construção — separados de propósito, pra a receita
-		# ser descoberta explorando e não de graça
-		make_item("madeira", -4.6, -1.2),
-		make_item("madeira", 3.8, 3.0),
-		make_item("madeira", -0.5, -4.2),
-		make_item("pedra", 5.2, 0.6),
-		make_item("pedra", -2.2, 4.2),
-		make_item("pedra", 1.8, -2.0),
-
-		# na mata: explorar longe de casa tem que pagar algo
-		make_item("madeira", -14.0, -6.0),
-		make_item("madeira", 13.5, 9.0),
-		make_item("madeira", 4.0, -15.0),
-		make_item("pedra", -11.0, 11.0),
-		make_item("pedra", 16.0, -4.0),
-		make_item("machado", -9.0, -14.5),
-	]
+	# make_item("agua_garrafa", -4.2, -3.4),
+	# make_item("agua_garrafa", 4.6, 2.8),
+	# make_item("agua_lata", 1.2, -4.0),
+	# make_item("lata_feijao", -3.0, 3.6),
+	# make_item("lata_feijao", 5.0, -2.2),
+	# make_item("lata_sardinha", -1.4, 1.0),
+	# make_item("barra_cereal", 3.2, 0.4),
+	# make_item("barra_cereal", -5.0, 0.8),
+	# make_item("refrigerante", 0.6, 3.2),
+	# make_item("pilha", -2.0, -1.6),
+	# make_item("pilha", 4.0, 4.2),
+	# make_item("faca", -1.0, -3.0),
+	# make_item("pe_de_cabra", 2.6, -3.6),
+	# make_item("bastao", -5.2, 2.4),
+	# make_item("madeira", -4.6, -1.2),
+	# make_item("madeira", 3.8, 3.0),
+	# make_item("madeira", -0.5, -4.2),
+	# make_item("pedra", 5.2, 0.6),
+	# make_item("pedra", -2.2, 4.2),
+	# make_item("pedra", 1.8, -2.0),
+	# make_item("madeira", -14.0, -6.0),
+	# make_item("madeira", 13.5, 9.0),
+	# make_item("madeira", 4.0, -15.0),
+	# make_item("pedra", -11.0, 11.0),
+	# make_item("pedra", 16.0, -4.0),
+	# make_item("machado", -9.0, -14.5),
 
 
 # ----------------------------------------------------------------------------
@@ -1348,20 +1710,21 @@ static func step(s: WorldState) -> void:
 	if not p.alive:
 		return
 
-	_step_build(s, p)
-	_step_sit(s, p)
-	_step_jump(p)
-	_step_guard(p)
-	_step_attack(s, p)
+	SimCombat.step_build(s, p)
+	SimNeeds.step_sit(s, p)
+	SimNeeds.step_jump(p)
+	SimCombat.step_guard(p)
+	SimCombat.step_attack(s, p)
 
 	if p.sleeping:
-		_step_sleep(s, p)
+		SimNeeds.step_sleep(s, p)
 	else:
-		_step_movement(s, p)
+		SimNeeds.step_movement(s, p)
 
-	_step_flashlight(p)
-	_step_needs(p)
-	_step_aliens(s, p)
+	SimNeeds.step_fall(s, p)
+	SimNeeds.step_flashlight(p)
+	SimNeeds.step_needs(p)
+	SimAlien.step_aliens(s, p)
 
 	if p.health <= 0.0:
 		p.health = 0.0
@@ -1376,679 +1739,3 @@ static func step(s: WorldState) -> void:
 			p.damage_source = "exaustao"
 		p.death_cause = p.damage_source
 		s.push_event("death", p.x, p.z, 0.0)
-
-
-# ----------------------------------------------------------------------------
-#  GUARDA — segurar custa cansaço continuamente. Não dá pra ficar parado
-#  defendendo pra sempre: a exaustão chega, a guarda cai, e você fica pior
-#  do que se tivesse corrido.
-# ----------------------------------------------------------------------------
-# Devolve os materiais e limpa o trabalho. Usado por cancelamento, golpe
-# recebido, sono, movimento — tudo que interrompe.
-static func abort_build(p: Survivor, reason: String) -> void:
-	if not p.building():
-		return
-
-	var recipe: Dictionary = RECIPES.get(p.build_kind, {})
-	var ingredients: Dictionary = recipe.get("ingredients", {})
-	for ing in ingredients:
-		for _n in int(ingredients[ing]):
-			p.inventory.append(make_item(ing, p.x, p.z))
-
-	p.build_kind = ""
-	p.build_ticks = 0
-	p.build_total = 0
-	p.last_message = reason
-
-
-# ----------------------------------------------------------------------------
-#  MONTAGEM — leva tempo e exige ficar parado. Mover, golpear ou levar um
-#  golpe cancela e devolve os materiais. É o mesmo compromisso do golpe e da
-#  guarda: um alien aparecendo no meio da montagem é uma decisão de verdade.
-# ----------------------------------------------------------------------------
-static func _step_build(s: WorldState, p: Survivor) -> void:
-	if not p.building():
-		return
-
-	if p.sleeping or not p.alive:
-		abort_build(p, "montagem interrompida")
-		return
-
-	# mover cancela (o comando de andar já registrou a intenção neste tick)
-	if p.input_x != 0.0 or p.input_z != 0.0:
-		abort_build(p, "saiu do lugar")
-		return
-
-	if p.attack_state != "":
-		abort_build(p, "montagem interrompida")
-		return
-
-	# afastou-se do ponto? (empurrão, por exemplo)
-	var ddx: float = p.build_x - p.x
-	var ddz: float = p.build_z - p.z
-	if ddx * ddx + ddz * ddz > BUILD_REACH * BUILD_REACH:
-		abort_build(p, "longe demais do ponto")
-		return
-
-	p.fatigue = minf(100.0, p.fatigue + BUILD_FATIGUE_PER_TICK)
-	p.build_ticks -= 1
-
-	if p.build_ticks > 0:
-		return
-
-	# --- concluído ---
-	var recipe: Dictionary = RECIPES[p.build_kind]
-	var struct_kind: String = recipe["builds"]
-
-	# revalida: o mundo pode ter mudado durante a montagem
-	if can_place(s, p, struct_kind, p.build_x, p.build_z):
-		s.structures.append(make_structure(struct_kind, p.build_x, p.build_z))
-		s.push_event("build", p.build_x, p.build_z, 0.0)
-		p.build_kind = ""
-		p.build_ticks = 0
-		p.build_total = 0
-		p.last_message = "construiu " + recipe["label"]
-	else:
-		abort_build(p, "o lugar não serve mais")
-
-
-# ----------------------------------------------------------------------------
-#  SENTAR — descanso rápido, sem acelerar o tempo. Levanta sozinho se um
-#  alien se aproximar: ser pego sentado é o risco da mecânica.
-# ----------------------------------------------------------------------------
-static func _step_sit(s: WorldState, p: Survivor) -> void:
-	if not p.sitting:
-		return
-
-	if p.sleeping or not p.alive:
-		p.sitting = false
-		return
-
-	# alien por perto: levanta automaticamente
-	for a in s.aliens:
-		if not a.alive:
-			continue
-		var ddx: float = a.x - p.x
-		var ddz: float = a.z - p.z
-		if ddx * ddx + ddz * ddz <= SIT_ALERT_RANGE * SIT_ALERT_RANGE:
-			p.sitting = false
-			p.last_message = "levantou num salto"
-			return
-
-	p.fatigue = maxf(0.0, p.fatigue - SIT_RECOVERY)
-
-	# cura lenta, mas só se o corpo tiver com o que trabalhar
-	if p.hunger < 70.0 and p.thirst < 70.0:
-		p.health = minf(100.0, p.health + SIT_HEAL)
-
-
-# ----------------------------------------------------------------------------
-#  PULO — custa cansaço, tem tempo de ar, e no ar você não pode golpear
-#  nem guardar. Comprometimento, igual ao resto do combate.
-# ----------------------------------------------------------------------------
-static func _step_jump(p: Survivor) -> void:
-	var wants: bool = p.input_jump
-	p.input_jump = false
-
-	# já no ar: só conta o tempo e calcula o arco
-	if p.air_timer > 0:
-		p.air_timer -= 1
-		var k: float = 1.0 - (float(p.air_timer) / float(JUMP_TICKS))
-		p.jump_height = sin(k * PI)      # sobe e desce
-		if p.air_timer <= 0:
-			p.jump_height = 0.0
-		return
-
-	p.jump_height = 0.0
-
-	if not wants or p.sleeping or not p.alive:
-		return
-
-	# golpeando não pula
-	if p.attack_state != "":
-		return
-
-	if p.fatigue >= JUMP_FATIGUE_LIMIT:
-		p.last_message = "sem força para pular"
-		return
-
-	p.air_timer = JUMP_TICKS
-	p.fatigue = minf(100.0, p.fatigue + JUMP_FATIGUE)
-	p.guarding = false               # no ar não dá pra guardar
-
-
-static func _step_guard(p: Survivor) -> void:
-	var wants: bool = p.input_guard
-	p.input_guard = false
-
-	# golpear, pular, sentar e guardar são exclusivos
-	if p.attack_state != "" or p.airborne() or p.sitting or p.building():
-		p.guarding = false
-		return
-
-	if not wants or p.sleeping or not p.alive:
-		if p.guarding:
-			p.guarding = false
-		return
-
-	if p.fatigue >= GUARD_FATIGUE_LIMIT:
-		if p.guarding:
-			p.guarding = false
-			p.last_message = "a guarda cedeu"
-		return
-
-	p.guarding = true
-	p.fatigue = minf(100.0, p.fatigue + GUARD_FATIGUE_DRAIN)
-
-
-# ----------------------------------------------------------------------------
-#  GOLPE — máquina de estados com COMPROMISSO: começou, vai até o fim.
-#  Não dá pra cancelar, e errar pune com tempo, não com dano.
-# ----------------------------------------------------------------------------
-static func _step_attack(s: WorldState, p: Survivor) -> void:
-	# --- em andamento: só conta o tempo ---
-	if p.attack_state != "":
-		p.attack_timer -= 1
-		if p.attack_timer > 0:
-			p.input_attack = false
-			return
-
-		if p.attack_state == "windup":
-			_resolve_swing(s, p)          # o golpe acontece AQUI
-			p.attack_state = "recover"
-			p.attack_timer = p.weapon().recover
-		else:
-			p.attack_state = ""
-
-		p.input_attack = false
-		return
-
-	# --- iniciar um golpe novo ---
-	if not p.input_attack:
-		return
-	p.input_attack = false
-
-	if p.sleeping or not p.alive or p.airborne() or p.sitting:
-		return
-
-	# no modo de posicionamento o clique escolhe o lugar, não golpeia
-	if p.pending_build != "":
-		return
-
-	if p.fatigue >= ATTACK_FATIGUE_LIMIT:
-		p.last_message = "sem força para golpear"
-		return
-
-	var w = p.weapon()
-	if w == null:
-		return
-
-	p.attack_state = "windup"
-	p.attack_timer = w.windup
-	p.guarding = false                    # golpear abandona a guarda
-	p.vx = 0.0                            # o golpe planta os pés
-	p.vz = 0.0
-
-
-# Resolve o acerto: escolhe alvo no arco à frente, aplica dano, cambaleio,
-# empurrão e desgaste da arma. Cansaço é cobrado ACERTE OU ERRE.
-static func _resolve_swing(s: WorldState, p: Survivor) -> void:
-	var w = p.weapon()
-	p.fatigue = minf(100.0, p.fatigue + w.fatigue_cost)
-
-	var best := -1
-	var best_dist: float = w.reach
-
-	for i in s.aliens.size():
-		var a = s.aliens[i]
-		if not a.alive:
-			continue
-
-		var ddx: float = a.x - p.x
-		var ddz: float = a.z - p.z
-		var dist: float = sqrt(ddx * ddx + ddz * ddz) - ALIEN_RADIUS
-		if dist > best_dist:
-			continue
-
-		# tem que estar no arco à frente — de costas não acerta
-		var to_target: float = atan2(-ddx, -ddz)
-		if absf(angle_difference(p.facing, to_target)) > ATTACK_ARC:
-			continue
-
-		best_dist = dist
-		best = i
-
-	if best < 0:
-		p.last_message = "golpe no vazio"
-		s.push_event("swing_miss", p.x, p.z, 0.0)
-		return
-
-	var a = s.aliens[best]
-	a.health -= w.damage
-	a.stagger = w.stagger
-
-	# empurrão: recua o alien na direção oposta ao jogador
-	var ddx: float = a.x - p.x
-	var ddz: float = a.z - p.z
-	var d: float = sqrt(ddx * ddx + ddz * ddz)
-	if d > 0.001:
-		var nx: float = a.x + ddx / d * STAGGER_PUSH
-		var nz: float = a.z + ddz / d * STAGGER_PUSH
-		if not s.blocked_r(nx, a.z, ALIEN_RADIUS):
-			a.x = nx
-		if not s.blocked_r(a.x, nz, ALIEN_RADIUS):
-			a.z = nz
-
-	# desgaste — arma infinita (punhos) tem durability -1
-	if w.durability > 0:
-		w.durability -= 1
-		if w.durability <= 0:
-			p.last_message = w.label + " quebrou!"
-			if p.equipped == w:
-				var idx: int = p.inventory.find(w)
-				if idx >= 0:
-					p.inventory.remove_at(idx)
-				p.equipped = null
-			s.push_event("weapon_break", p.x, p.z, 0.0)
-
-	if a.health <= 0.0:
-		a.health = 0.0
-		a.alive = false
-		a.state = "patrol"
-		p.last_message = "derrubou a criatura"
-		s.push_event("alien_death", a.x, a.z, 0.0)
-	else:
-		if p.last_message.find("quebrou") < 0:
-			p.last_message = "acertou o golpe"
-		s.push_event("alien_hit", a.x, a.z, w.damage)
-
-
-# ----------------------------------------------------------------------------
-#  ALIEN — percepção e comportamento. Tudo aqui é AUTORIDADE DO SERVIDOR.
-# ----------------------------------------------------------------------------
-static func _step_aliens(s: WorldState, p: Survivor) -> void:
-	for a in s.aliens:
-		a.prev_x = a.x
-		a.prev_z = a.z
-
-		if not a.alive:
-			continue
-
-		if a.attack_cd > 0:
-			a.attack_cd -= 1
-
-		# cambaleando: não anda, não ataca, e o golpe em andamento é cancelado.
-		if a.stagger > 0:
-			a.stagger -= 1
-			a.attack_state = ""
-			a.attack_timer = 0
-			continue
-
-		# golpe em andamento tem prioridade: enquanto prepara, ele NÃO se move
-		if a.attack_state != "":
-			_step_alien_attack(s, a, p)
-			continue
-
-		if not p.alive:
-			a.state = "patrol"
-			_alien_patrol(s, a)
-			continue
-
-		# --- percepção ---
-		if _alien_perceives(s, a, p):
-			a.state = "chase"
-			a.memory = ALIEN_MEMORY_TICKS
-			a.target_x = p.x
-			a.target_z = p.z
-		elif a.state == "chase":
-			a.memory -= 1
-			if a.memory <= 0:
-				a.state = "patrol"    # desiste e volta a vagar
-
-		# --- ação ---
-		if a.state == "chase":
-			_alien_chase(s, a, p)
-		else:
-			_alien_patrol(s, a)
-
-
-# Três canais de percepção. Cada um cria uma decisão diferente pro jogador.
-static func _alien_perceives(s: WorldState, a, p: Survivor) -> bool:
-	var ddx: float = p.x - a.x
-	var ddz: float = p.z - a.z
-	var dist: float = sqrt(ddx * ddx + ddz * ddz)
-
-	# 1. LUZ — lanterna acesa OU parado numa área iluminada por fogueira.
-	#    Visível de longe e de qualquer ângulo. Paredes ainda bloqueiam.
-	#    A fogueira ilumina, mas te entrega: luz é sempre uma troca.
-	if dist <= ALIEN_LIGHT_VISION:
-		if p.flashlight_on or s.lit_by_structure(p.x, p.z):
-			if not s.line_blocked(a.x, a.z, p.x, p.z):
-				return true
-
-	# 2. VISÃO — cone à frente, alcance maior à noite (ele é adaptado ao escuro)
-	var vision: float = ALIEN_VISION_NIGHT if s.is_night() else ALIEN_VISION_DAY
-	if dist <= vision:
-		var to_player: float = atan2(-ddx, -ddz)   # mesma convenção do facing
-		if absf(angle_difference(a.facing, to_player)) <= ALIEN_VISION_HALF_CONE:
-			if not s.line_blocked(a.x, a.z, p.x, p.z):
-				return true
-
-	# 3. SOM — ignora direção. Parede abafa, mas não silencia.
-	var heard: float = p.noise
-	if s.line_blocked(a.x, a.z, p.x, p.z):
-		heard *= 0.5
-	if dist <= heard:
-		return true
-
-	return false
-
-
-static func _alien_chase(s: WorldState, a, p: Survivor) -> void:
-	var ddx: float = p.x - a.x
-	var ddz: float = p.z - a.z
-	var dist: float = sqrt(ddx * ddx + ddz * ddz)
-
-	# --- ataque: inicia a PREPARAÇÃO, não o golpe ---
-	if dist <= ALIEN_ATTACK_RANGE:
-		if a.attack_cd <= 0 and a.attack_state == "":
-			a.attack_state = "windup"
-			a.attack_timer = ALIEN_ATTACK_WINDUP
-			s.push_event("alien_windup", a.x, a.z, 0.0)
-		return
-
-	_alien_move_toward(s, a, a.target_x, a.target_z, ALIEN_CHASE_SPEED)
-
-
-# Máquina de estados do golpe do alien. A preparação é o TELEGRAFO: sem ela,
-# aparar dependeria de sorte. Com ela, a defesa é reação.
-static func _step_alien_attack(s: WorldState, a, p: Survivor) -> void:
-	a.attack_timer -= 1
-
-	# durante a preparação ele encara o alvo, mas não anda
-	if a.attack_state == "windup":
-		a.facing = atan2(-(p.x - a.x), -(p.z - a.z))
-
-	if a.attack_timer > 0:
-		return
-
-	if a.attack_state == "windup":
-		# o golpe sai AQUI. Se o jogador saiu do alcance, ERRA —
-		# então recuar durante a preparação é defesa válida.
-		var ddx: float = p.x - a.x
-		var ddz: float = p.z - a.z
-		var dist: float = sqrt(ddx * ddx + ddz * ddz)
-
-		if dist <= ALIEN_ATTACK_RANGE + 0.25 and p.alive:
-			_resolve_alien_hit(s, a, p)
-		else:
-			s.push_event("alien_miss", a.x, a.z, 0.0)
-
-		a.attack_state = "recover"
-		a.attack_timer = ALIEN_ATTACK_RECOVER
-	else:
-		a.attack_state = ""
-		a.attack_cd = ALIEN_ATTACK_COOLDOWN
-
-
-# Aplica o golpe do alien, considerando a guarda. Bloquear só funciona DE
-# FRENTE: pelas costas ou dos lados o golpe passa inteiro.
-static func _resolve_alien_hit(s: WorldState, a, p: Survivor) -> void:
-	var dmg: float = ALIEN_ATTACK_DAMAGE
-	var blocked := false
-
-	if p.guarding:
-		var to_attacker: float = atan2(-(a.x - p.x), -(a.z - p.z))
-		if absf(angle_difference(p.facing, to_attacker)) <= GUARD_ARC:
-			var w = p.weapon()
-			var absorb: float = clampf(w.block if w != null else 0.0, 0.0, 0.95)
-			dmg *= (1.0 - absorb)
-			blocked = true
-
-			p.fatigue = minf(100.0, p.fatigue + GUARD_BLOCK_FATIGUE)
-
-			# empurra o alien e o cambaleia: é a janela do contra-ataque
-			a.stagger = maxi(a.stagger, GUARD_STAGGER)
-			var ddx: float = a.x - p.x
-			var ddz: float = a.z - p.z
-			var d: float = sqrt(ddx * ddx + ddz * ddz)
-			if d > 0.001:
-				var nx: float = a.x + ddx / d * GUARD_PUSH
-				var nz: float = a.z + ddz / d * GUARD_PUSH
-				if not s.blocked_r(nx, a.z, ALIEN_RADIUS):
-					a.x = nx
-				if not s.blocked_r(a.x, nz, ALIEN_RADIUS):
-					a.z = nz
-
-			# bloquear desgasta a arma
-			if w != null and w.durability > 0:
-				w.durability -= 1
-				if w.durability <= 0:
-					p.last_message = w.label + " quebrou ao aparar!"
-					if p.equipped == w:
-						var idx: int = p.inventory.find(w)
-						if idx >= 0:
-							p.inventory.remove_at(idx)
-						p.equipped = null
-					p.guarding = false
-					s.push_event("weapon_break", p.x, p.z, 0.0)
-
-	p.health -= dmg
-	p.damage_source = "alien"
-
-	if p.building():
-		abort_build(p, "a montagem foi interrompida")
-
-	if p.sleeping:
-		p.sleeping = false
-
-	if blocked:
-		if p.last_message.find("quebrou") < 0:
-			p.last_message = "aparou o golpe"
-		s.push_event("block", p.x, p.z, dmg)
-	else:
-		p.last_message = "levou um golpe!"
-		s.push_event("hit", p.x, p.z, dmg)
-
-
-static func _alien_patrol(s: WorldState, a) -> void:
-	if a.patrol.is_empty():
-		return
-
-	var wp: Vector2 = a.patrol[a.patrol_index]
-	var ddx: float = wp.x - a.x
-	var ddz: float = wp.y - a.z
-
-	if ddx * ddx + ddz * ddz < 0.25:
-		a.patrol_index = (a.patrol_index + 1) % a.patrol.size()
-		wp = a.patrol[a.patrol_index]
-
-	_alien_move_toward(s, a, wp.x, wp.y, ALIEN_PATROL_SPEED)
-
-
-static func _alien_move_toward(s: WorldState, a, tx: float, tz: float,
-		speed: float) -> void:
-	var ddx: float = tx - a.x
-	var ddz: float = tz - a.z
-	var dist: float = sqrt(ddx * ddx + ddz * ddz)
-	if dist < 0.001:
-		return
-
-	var step_x: float = ddx / dist * speed
-	var step_z: float = ddz / dist * speed
-
-	# um eixo por vez, igual ao jogador: permite deslizar em vez de travar
-	if not s.blocked_r(a.x + step_x, a.z, ALIEN_RADIUS):
-		a.x += step_x
-	if not s.blocked_r(a.x, a.z + step_z, ALIEN_RADIUS):
-		a.z += step_z
-
-	a.facing = atan2(-step_x, -step_z)
-
-
-static func _step_flashlight(p: Survivor) -> void:
-	# dormindo, apaga a lanterna (e economiza pilha)
-	if p.sleeping and p.flashlight_on:
-		p.flashlight_on = false
-		return
-
-	if not p.flashlight_on:
-		return
-
-	p.battery = maxf(0.0, p.battery - BATTERY_DRAIN)
-	if p.battery <= 0.0:
-		p.flashlight_on = false
-		p.last_message = "a lanterna apagou"
-
-
-static func _step_sleep(s: WorldState, p: Survivor) -> void:
-	# dormir com um alien por perto é impossível: você acorda assustado
-	for a in s.aliens:
-		var ddx: float = a.x - p.x
-		var ddz: float = a.z - p.z
-		if ddx * ddx + ddz * ddz <= ALIEN_WAKE_RANGE * ALIEN_WAKE_RANGE:
-			p.sleeping = false
-			p.last_message = "acordou assustado — tem algo perto"
-			return
-
-	p.fatigue = maxf(0.0, p.fatigue - p.sleep_recovery)
-
-	if p.hunger < 70.0 and p.thirst < 70.0:
-		p.health = minf(100.0, p.health + 0.02)
-
-	if p.fatigue <= 0.0:
-		p.sleeping = false
-		p.last_message = "descansado"
-	elif p.hunger >= SLEEP_WAKE_NEED:
-		p.sleeping = false
-		p.last_message = "acordou de fome"
-	elif p.thirst >= SLEEP_WAKE_NEED:
-		p.sleeping = false
-		p.last_message = "acordou de sede"
-
-
-static func _step_movement(s: WorldState, p: Survivor) -> void:
-	var wants_to_move := p.input_x != 0.0 or p.input_z != 0.0
-
-	# Sentado não se move — mas CONTINUA MIRANDO. Vigiar o alien enquanto
-	# descansa é o uso inteligente da mecânica, e mantém o cone de visão
-	# relevante em vez de te deixar cego durante a recuperação.
-	if p.sitting:
-		p.vx = 0.0
-		p.vz = 0.0
-		p.sprinting = false
-		p.facing = p.aim
-		return
-
-	# guardando não corre
-	if p.guarding:
-		p.sprinting = false
-	else:
-		p.sprinting = p.input_sprint and wants_to_move and p.fatigue < SPRINT_FATIGUE_LIMIT
-
-	var top_speed := p.max_speed
-	if p.sprinting:
-		top_speed *= p.sprint_mult
-
-	# golpe em andamento: você está comprometido, quase parado
-	if p.attack_state != "":
-		top_speed *= ATTACK_MOVE_MULT
-
-	# guardando você se arrasta
-	if p.guarding:
-		top_speed *= GUARD_MOVE_MULT
-
-	# leve impulso no ar
-	if p.airborne():
-		top_speed *= JUMP_SPEED_MULT
-
-	# correr no escuro sem lanterna é imprudente: você tropeça
-	if s.is_night() and not p.flashlight_on and p.night_vision < 1.0 \
-			and not s.lit_by_structure(p.x, p.z):
-		top_speed *= lerpf(0.65, 1.0, p.night_vision)
-
-	var load_ratio := p.carried_weight() / p.max_carry
-	if load_ratio > 0.6:
-		top_speed *= lerpf(1.0, 0.75, (load_ratio - 0.6) / 0.4)
-
-	var desired_x := p.input_x * top_speed
-	var desired_z := p.input_z * top_speed
-
-	var rate := p.accel if wants_to_move else p.decel
-	p.vx = move_toward(p.vx, desired_x, rate)
-	p.vz = move_toward(p.vz, desired_z, rate)
-
-	var air: bool = p.airborne()
-
-	if not s.blocked_for_player(p.x + p.vx, p.z, air):
-		p.x += p.vx
-	else:
-		p.vx = 0.0
-
-	if not s.blocked_for_player(p.x, p.z + p.vz, air):
-		p.z += p.vz
-	else:
-		p.vz = 0.0
-
-	if absf(p.vx) + absf(p.vz) > 0.002:
-		p.stat_distance += sqrt(p.vx * p.vx + p.vz * p.vz)
-
-	# ---- ORIENTAÇÃO: o movimento é desacoplado do olhar ----
-	if p.attack_state != "":
-		# COMPROMISSO: golpe começado tem direção decidida. Não corrige mirando.
-		pass
-	elif p.sprinting:
-		# Correndo você olha pra onde corre — não dá pra fugir de alguém
-		# e encarar ele ao mesmo tempo. É isto que substitui a antiga regra
-		# de "destravar pra fugir".
-		if absf(p.vx) + absf(p.vz) > 0.002:
-			p.facing = atan2(-p.vx, -p.vz)
-	else:
-		# padrão: encara o cursor
-		p.facing = p.aim
-
-	p.input_x = 0.0
-	p.input_z = 0.0
-	p.input_sprint = false
-
-
-static func _step_needs(p: Survivor) -> void:
-	var scale := 1.0
-	var effort := 1.0
-
-	# quanto barulho está fazendo — o alien escuta isto
-	if p.sleeping:
-		p.noise = NOISE_SLEEP
-	elif p.sitting:
-		p.noise = NOISE_SIT
-	elif p.sprinting:
-		p.noise = NOISE_SPRINT
-	elif absf(p.vx) + absf(p.vz) > 0.002:
-		p.noise = NOISE_WALK
-	else:
-		p.noise = NOISE_IDLE
-
-	if p.sleeping:
-		scale = SLEEP_NEED_SCALE
-	elif p.sitting:
-		scale = SIT_NEED_SCALE
-	else:
-		if p.sprinting:
-			effort = SPRINT_FATIGUE_COST
-		elif absf(p.vx) + absf(p.vz) > 0.002:
-			effort = WALK_FATIGUE_COST
-
-	p.hunger = minf(100.0, p.hunger + p.hunger_rate * scale)
-	p.thirst = minf(100.0, p.thirst + p.thirst_rate * scale)
-
-	if not p.sleeping and not p.sitting:
-		p.fatigue = minf(100.0, p.fatigue + p.fatigue_rate * effort)
-		if p.sprinting:
-			p.thirst = minf(100.0, p.thirst + p.thirst_rate * 0.5)
-
-	if p.hunger >= 100.0 or p.thirst >= 100.0:
-		p.health -= 0.1
-		if p.hunger >= 100.0:
-			p.damage_source = "fome"
-		else:
-			p.damage_source = "sede"

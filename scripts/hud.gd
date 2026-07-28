@@ -65,11 +65,6 @@ func _build_needs_panel() -> void:
 	col.add_theme_constant_override("separation", 2)
 	add_child(col)
 
-	var name_label := Label.new()
-	name_label.text = GameServer.state.player.display_name
-	name_label.add_theme_font_size_override("font_size", 11)
-	col.add_child(name_label)
-
 	_clock = Label.new()
 	_clock.add_theme_font_size_override("font_size", 9)
 	_clock.modulate = Color(1, 1, 1, 0.75)
@@ -234,7 +229,7 @@ func _on_death_button() -> void:
 
 func _restart() -> void:
 	get_tree().paused = false
-	get_tree().change_scene_to_file.call_deferred("res://char_creation.tscn")
+	get_tree().change_scene_to_file.call_deferred("res://main.tscn")
 
 
 func _input(event: InputEvent) -> void:
@@ -263,9 +258,10 @@ func _fill_death_text(s, p) -> void:
 		"fome": cause = "de fome"
 		"sede": cause = "de sede"
 		"alien": cause = "para algo na escuridão"
+		"queda": cause = "numa queda"
 
 	var lines: Array = [
-		"%s morreu %s." % [p.display_name, cause],
+		"Você morreu %s." % cause,
 		"",
 		"Sobreviveu %d dia(s) — caiu às %02d:%02d" % [days, hh, mm],
 		"Percorreu %d metros" % roundi(p.stat_distance),
@@ -333,7 +329,13 @@ func _process(delta: float) -> void:
 	_fills["battery"].color = C_BATTERY if p.flashlight_on else C_BATTERY.darkened(0.45)
 
 	var night_tag := "  ·  noite" if s.is_night() else ""
-	_clock.text = "Dia %d  —  %s%s" % [s.day() + 1, _time_of_day(s), night_tag]
+	var floor_tag := ""
+	if p.level > 0:
+		floor_tag = "  ·  %dº andar" % (p.level + 1)
+	elif p.level < 0:
+		floor_tag = "  ·  subsolo"
+	_clock.text = "Dia %d  —  %s%s%s" % [
+		s.day() + 1, _time_of_day(s), night_tag, floor_tag]
 	_clock.modulate = Color(0.62, 0.72, 1.0) if s.is_night() else Color(1, 1, 1, 0.75)
 	_sleep_veil.visible = p.sleeping
 
@@ -397,7 +399,17 @@ func _update_prompt(s, p) -> void:
 		_prompt.text = ""
 		return
 
-	var idx: int = s.nearest_item(p.x, p.z)
+	# mesma prioridade do Sim.InteractCommand: porta/janela antes de item
+	var oi: int = s.nearest_opening(p.x, p.z, p.level)
+	if oi >= 0:
+		var o = s.openings[oi]
+		var noun: String = "porta" if o.kind == "door" else "janela"
+		var verb: String = "fechar" if o.open else "abrir"
+		_prompt.text = "E — %s %s" % [verb, noun]
+		_prompt.modulate = Color(1, 1, 1, 0.95)
+		return
+
+	var idx: int = s.nearest_item(p.x, p.z, p.level)
 	if idx >= 0:
 		_prompt.text = "E — pegar %s" % s.items[idx].label
 		_prompt.modulate = Color(1, 1, 1, 0.95)
@@ -436,7 +448,7 @@ func _update_status(s, p) -> void:
 	elif p.fatigue >= Sim.ATTACK_FATIGUE_LIMIT:
 		_status.text = "SEM FORÇA — não consegue golpear"
 		_status.modulate = C_HEALTH_BAD
-	elif s.lit_by_structure(p.x, p.z) and s.is_night():
+	elif s.lit_by_structure(p.x, p.z, p.level) and s.is_night():
 		_status.text = "NA LUZ DA FOGUEIRA — visível de longe"
 		_status.modulate = Color(1.0, 0.70, 0.35)
 	elif p.flashlight_on and p.battery < Sim.BATTERY_LOW:

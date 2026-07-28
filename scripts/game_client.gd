@@ -27,6 +27,34 @@ const CAMERA_FOLLOW := 14.0
 const TURN_SHARPNESS := 12.0
 const WALL_HEIGHT := 2.5
 
+# Perímetro da casa (DUPLICADO de Sim._build_room — x -6..6, z -5..5 —
+# porque isso não é dado de simulação, não tem por que morar lá). Usado pra
+# saber quando esconder de vez as paredes do 2º andar (ver _update_occluders)
+# — de dentro do térreo elas não podem aparecer nunca, nem "quase
+# invisíveis" — e também como pegada do telhado (ver _build_roof).
+const HOUSE_HALF_X := 6.0
+const HOUSE_HALF_Z := 5.0
+
+# --- telhado ---
+# Cobre a casa inteira, acima dos dois andares. Some por completo quando o
+# jogador entra (senão tampava a cena, igual a laje faria sem o corte
+# binário do 2º andar); do lado de fora, desvanece JUNTO com qualquer parede
+# que esteja desvanecendo (ver fim de _update_occluders) — não tem teste de
+# oclusão próprio, é reflexo direto do que as paredes já decidiram.
+const ROOF_OVERHANG := 0.5
+const ROOF_HEIGHT := 1.8
+const ROOF_FADE := 6.0
+
+# --- porta e janela (folha animada) ---
+# WINDOW_SILL bate com a altura visual do "muro baixo" (_wall_height_of usa
+# 0.75 pra wall.low) — é o parapeito por baixo da janela, então a folha
+# precisa começar exatamente onde ele termina, sem vão nem sobreposição.
+# A porta usa a mesma WALL_HEIGHT da parede — do chão até o teto, sem sobrar
+# vão em cima.
+const WINDOW_SILL := 0.75
+const OPENING_SWING := deg_to_rad(100.0)
+const OPENING_SWING_SPEED := 6.0
+
 # --- desaparecimento de paredes (problema clássico do isométrico) ---
 # REGRA ÚNICA: desvanece a parede que esconde DA CÂMERA algo que o jogador
 # PRECISA ver. Duas coisas se qualificam:
@@ -163,6 +191,14 @@ var _fire_lights: Array = []
 var _wall_nodes: Array = []
 var _wall_mats: Array = []
 var _wall_alpha: Array = []
+var _opening_pivots: Array = []  # índice acompanha state.openings (dobradiça)
+var _opening_swing: Array = []   # ângulo atual (rad) de cada uma, suavizado
+var _slab_nodes: Array = []      # índice acompanha state.slabs
+var _slab_mats: Array = []
+var _slab_alpha: Array = []
+var _roof: MeshInstance3D
+var _roof_mat: StandardMaterial3D
+var _roof_alpha := 1.0
 var _canopy_mats: Array = []    # um por árvore: precisam desvanecer separadas
 var _canopy_nodes: Array = []
 var _tree_alpha: Array = []
@@ -170,6 +206,8 @@ var _ghost: Node3D
 var _ghost_mat: StandardMaterial3D
 var _ghost_pos := Vector3.ZERO
 var _ghost_valid := false
+var _level_roots := {}      # level -> Node3D com tudo daquele andar
+var _wall_levels: Array = []
 var _alien_lunge: Array = []     # 0..1, animação da investida
 var _alien_torsos: Array = []
 var _alien_eyes: Array = []
@@ -177,6 +215,10 @@ var _env: Environment
 var _vision_mat: ShaderMaterial
 var _flashlight: SpotLight3D
 var _flicker := 1.0
+var _ground_patch: Node3D    # substitui o Ground original (tem o vão da escada)
+var _forest_root: Node3D
+var _aliens_root: Node3D
+var _basement_stairs_root: Node3D   # sempre visível, mesmo com o jogador embaixo
 
 
 func _ready() -> void:
@@ -198,11 +240,13 @@ func _ready() -> void:
 	_camera.position = _camera_offset
 
 	_build_environment()
+	_build_ground()
 	_build_vision_overlay()
 	_build_flashlight()
 	_build_ghost()
 	_build_forest()
 	_build_walls()
+	_build_roof()
 	_build_items()
 	_build_aliens()
 	_build_blood()
@@ -238,6 +282,59 @@ func _build_environment() -> void:
 	add_child(we)
 
 	_sun.shadow_enabled = true
+
+
+# O chão da cena (Ground, PlaneMesh de uma peça só) não tem VÃO nenhum — olhar
+# escada abaixo pro subsolo bateria nele e pararia ali, sólido, mesmo com o
+# jogador já descendo. A câmera fica sempre ACIMA de y=0 (ver cam_target em
+# _process), então o raio até um alvo abaixo do chão cruza y=0 no meio do
+# caminho — sem um vão ali, o chão bloqueia a visão por completo assim que se
+# pisa na escada. É exatamente o problema que os vãos da escada de cima já
+# resolvem pra laje do 2º andar (Sim._build_slabs — 4 retângulos ao redor do
+# buraco). Aqui é o mesmo truque, só que pro térreo: escondemos o Ground
+# original e reconstruímos a mesma área em 4 pedaços, com um vão exatamente
+# no lugar da escada do subsolo.
+func _build_ground() -> void:
+	var original := get_node_or_null("Ground")
+	if original:
+		original.visible = false
+
+	# Sem cor própria: o Ground original não tinha material nenhum (só o
+	# padrão cinza/branco do motor). Reaproveitar isso em vez de inventar uma
+	# cor nova evita a troca de aparência que o verde daria.
+	var mat := StandardMaterial3D.new()
+	mat.roughness = 1.0
+
+	var half := 30.0   # cobre a mesma área do PlaneMesh original (60x60)
+	var hx: float = Sim.BASEMENT_STAIR_X
+	var hz: float = Sim.BASEMENT_STAIR_Z
+	var hw: float = Sim.BASEMENT_STAIR_W
+	var hd: float = Sim.BASEMENT_STAIR_D
+
+	var container := Node3D.new()
+	container.name = "Ground2"
+	add_child(container)
+	_ground_patch = container
+
+	# [x, z, w, d] — mesmos 4 retângulos ao redor de um vão que _build_slabs
+	# já usa pro 2º andar, só que aqui em volta da escada do SUBSOLO.
+	var pieces := [
+		[-half, -half, hx - (-half), half * 2.0],            # faixa oeste
+		[hx + hw, -half, half - (hx + hw), half * 2.0],       # faixa leste
+		[hx, -half, hw, hz - (-half)],                        # norte do vão
+		[hx, hz + hd, hw, half - (hz + hd)],                  # sul do vão
+	]
+
+	for piece in pieces:
+		var mesh := BoxMesh.new()
+		mesh.size = Vector3(piece[2], 0.1, piece[3])
+
+		var node := MeshInstance3D.new()
+		node.mesh = mesh
+		node.material_override = mat
+		node.position = Vector3(
+			piece[0] + piece[2] * 0.5, -0.05, piece[1] + piece[3] * 0.5)
+		container.add_child(node)
 
 
 # Camada de pós-processamento que embaça sutilmente o que está fora do cone.
@@ -278,6 +375,21 @@ func _build_flashlight() -> void:
 	_flashlight.shadow_enabled = true
 	_flashlight.visible = false
 	_player_mesh.add_child(_flashlight)
+
+
+# Cada andar tem um nó raiz, posicionado na altura dele. Isso resolve duas
+# coisas de uma vez: a altura visual sai de graça, e mostrar/esconder um andar
+# inteiro é um único `visible`.
+func _level_root(level: int) -> Node3D:
+	if _level_roots.has(level):
+		return _level_roots[level]
+
+	var root := Node3D.new()
+	root.name = "Level%d" % level
+	root.position = Vector3(0, level * Sim.FLOOR_HEIGHT, 0)
+	add_child(root)
+	_level_roots[level] = root
+	return root
 
 
 # Prévia de construção: cilindro translúcido que segue o cursor.
@@ -353,7 +465,7 @@ func _update_ghost(s, p) -> void:
 	_ghost_valid = Sim.can_place(s, p, struct_kind, _ghost_pos.x, _ghost_pos.z)
 
 	_ghost.visible = true
-	_ghost.position = _ghost_pos
+	_ghost.position = _ghost_pos + Vector3(0, p.height, 0)
 
 	var c := Color(0.35, 0.95, 0.45) if _ghost_valid else Color(0.95, 0.30, 0.25)
 	_ghost_mat.albedo_color = Color(c.r, c.g, c.b, 0.40)
@@ -377,6 +489,7 @@ func _build_forest() -> void:
 	var container := Node3D.new()
 	container.name = "Forest"
 	add_child(container)
+	_forest_root = container
 
 	var trunk_mat := StandardMaterial3D.new()
 	trunk_mat.albedo_color = Color(0.20, 0.15, 0.11)
@@ -440,9 +553,11 @@ func _build_forest() -> void:
 
 
 func _build_walls() -> void:
-	var container := Node3D.new()
-	container.name = "Walls"
-	add_child(container)
+	_build_slabs()
+	_build_basement_floor()
+	_build_stairs()
+	_build_basement_stairs()
+	_build_openings()
 
 	# Um material POR PAREDE: elas precisam desvanecer individualmente.
 	for wall in GameServer.state.walls:
@@ -466,17 +581,323 @@ func _build_walls() -> void:
 			h * 0.5,
 			wall.z + wall.d * 0.5
 		)
-		container.add_child(node)
+		_level_root(wall.level).add_child(node)
 
 		_wall_nodes.append(node)
 		_wall_mats.append(mat)
 		_wall_alpha.append(1.0)
+		_wall_levels.append(wall.level)
+
+
+# Porta/janela: um PIVÔ na dobradiça + a folha deslocada meio-comprimento
+# dele — rotacionar o pivô em Y faz a folha girar feito uma porta de
+# verdade, em vez de só sumir/aparecer. A dobradiça fica sempre na ponta
+# "menor índice" do retângulo (o.x se for larga em X, o.z se for larga em Z
+# — porta e janela ficam em paredes de orientações diferentes, uma corre em
+# X, a outra em Z, então o eixo de deslocamento muda conforme o caso).
+#
+# Ambas marrom (pedido): a folha da janela é mais clara que a porta só pra
+# não confundir as duas à distância.
+func _build_openings() -> void:
+	for o in GameServer.state.openings:
+		var mat := StandardMaterial3D.new()
+		mat.roughness = 0.8
+		var is_window: bool = o.kind == "window"
+		mat.albedo_color = Color(0.45, 0.28, 0.16) if is_window \
+			else Color(0.40, 0.24, 0.12)
+
+		# a janela senta EM CIMA do parapeito baixo (WINDOW_SILL até
+		# WALL_HEIGHT); a porta vai do chão até o teto, mesma altura da parede
+		var y_base: float = WINDOW_SILL if is_window else 0.0
+		var panel_h: float = (WALL_HEIGHT - WINDOW_SILL) if is_window else WALL_HEIGHT
+
+		var wide_x: bool = o.w >= o.d
+
+		var pivot := Node3D.new()
+		pivot.position = Vector3(o.x, y_base, o.z + o.d * 0.5) if wide_x \
+			else Vector3(o.x + o.w * 0.5, y_base, o.z)
+		_level_root(o.level).add_child(pivot)
+
+		var mesh := BoxMesh.new()
+		mesh.size = Vector3(o.w, panel_h, o.d)
+
+		var panel := MeshInstance3D.new()
+		panel.mesh = mesh
+		panel.material_override = mat
+		# deslocada meio-comprimento do pivô, no mesmo eixo em que o
+		# retângulo é largo — é isso que faz ela preencher o vão quando
+		# fechada (ângulo 0) e varrer pro lado quando gira
+		panel.position = Vector3(o.w * 0.5, panel_h * 0.5, 0.0) if wide_x \
+			else Vector3(0.0, panel_h * 0.5, o.d * 0.5)
+		pivot.add_child(panel)
+
+		_opening_pivots.append(pivot)
+		_opening_swing.append(0.0)
+
+
+# Térreo, olhando pra dentro de casa: nada do 2º andar pode aparecer, nem
+# parede nem porta/janela. Compartilhado por _update_occluders (paredes) e
+# _update_openings (portas/janelas) — as duas seguem a MESMA regra.
+func _inside_ground_floor(p) -> bool:
+	return p.height <= 0.05 \
+		and absf(p.x) < HOUSE_HALF_X and absf(p.z) < HOUSE_HALF_Z
+
+
+# Fora do subsolo, nada de lá pode aparecer — corte seco, mesmo espírito do
+# 2º andar visto de baixo. Aqui não precisa checar x/z: o subsolo é um
+# cômodo isolado, não tem como "estar perto" dele sem já estar dentro.
+func _player_underground(p) -> bool:
+	return p.height < -0.05
+
+
+# Debaixo da casa é um cômodo isolado: com o jogador lá, tudo que existe
+# ACIMA (chão exterior, casa, telhado, mata, aliens) precisa sumir de vez —
+# senão a câmera, que fica sempre acima de y=0 (ver cam_target em
+# _process), continua olhando pro chão/paredes sólidos em vez do porão.
+# Diferente do desvanecimento normal por oclusão (perto do jogador): aqui é
+# corte binário, a mesma ideia do 2º andar visto de baixo — só que ao
+# contrário, escondendo tudo que fica ACIMA de quem está embaixo.
+func _update_underground_visibility(p) -> void:
+	var underground: bool = _player_underground(p)
+
+	if _ground_patch:
+		_ground_patch.visible = not underground
+	if _forest_root:
+		_forest_root.visible = not underground
+	if _aliens_root:
+		_aliens_root.visible = not underground
+	if _roof:
+		_roof.visible = _roof.visible and not underground
+	if _level_roots.has(0):
+		_level_roots[0].visible = not underground
+	if _level_roots.has(1):
+		_level_roots[1].visible = not underground
+
+
+# Gira a folha na dobradiça em vez de só trocar visibilidade — fechada
+# (ângulo 0) ela preenche o vão; aberta, varre ~100°. A colisão do Sim
+# continua binária (aberto/fechado, sem meio-termo) — isto é só a
+# apresentação alcançando o estado dela com suavização.
+func _update_openings(s, p, delta: float) -> void:
+	var inside_ground_floor: bool = _inside_ground_floor(p)
+
+	var w: float = 1.0 - exp(-OPENING_SWING_SPEED * delta)
+	for i in s.openings.size():
+		var o = s.openings[i]
+
+		if o.level > 0 and inside_ground_floor:
+			_opening_pivots[i].visible = false
+			continue
+		_opening_pivots[i].visible = true
+
+		var target: float = OPENING_SWING if o.open else 0.0
+		var angle: float = lerpf(_opening_swing[i], target, w)
+		_opening_swing[i] = angle
+		# NOTA: se a folha abrir "pro lado errado" na sua tela, é só trocar
+		# o sinal aqui — depende de qual ponta do vão é a dobradiça.
+		_opening_pivots[i].rotation.y = angle
+
+
+# Piso do 2º andar. Sem a laje dava pra ver o vácuo por baixo.
+# O subsolo não tem Slab nenhum na simulação (on_slab() já trata level <= 0
+# como "sempre tem chão" — ver nota em WorldState.on_slab), mas
+# VISUALMENTE precisa de um piso mesmo assim, senão o cômodo fica vazio por
+# baixo. Branco/cinza igual ao Ground original — pedido explícito, pra não
+# repetir o erro do verde inventado no chão exterior.
+func _build_basement_floor() -> void:
+	var mat := StandardMaterial3D.new()
+	mat.roughness = 1.0
+
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(Sim.BASEMENT_W, 0.1, Sim.BASEMENT_D)
+
+	var node := MeshInstance3D.new()
+	node.mesh = mesh
+	node.material_override = mat
+	node.position = Vector3(
+		Sim.BASEMENT_X + Sim.BASEMENT_W * 0.5,
+		-0.05,
+		Sim.BASEMENT_Z + Sim.BASEMENT_D * 0.5
+	)
+	_level_root(-1).add_child(node)
+
+
+func _build_slabs() -> void:
+	# Um material POR LAJE — igual às paredes: cada uma precisa desvanecer
+	# separada, senão uma escondendo o personagem obrigaria todas a sumirem.
+	for sl in GameServer.state.slabs:
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = Color(0.30, 0.28, 0.25)
+		mat.roughness = 0.9
+		mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+
+		var mesh := BoxMesh.new()
+		mesh.size = Vector3(sl.w, 0.24, sl.d)
+
+		var node := MeshInstance3D.new()
+		node.mesh = mesh
+		node.material_override = mat
+		# o topo da laje fica em y=0 do andar dela
+		node.position = Vector3(sl.x + sl.w * 0.5, -0.12, sl.z + sl.d * 0.5)
+		_level_root(sl.level).add_child(node)
+
+		_slab_nodes.append(node)
+		_slab_mats.append(mat)
+		_slab_alpha.append(1.0)
+
+
+# A escada é só visual: a transição em si é contínua no Sim (ver
+# WorldState.stair_progress) — não existe mais um "gatilho" separado, o
+# jogador sobe andando pelo mesmo retângulo que os degraus ocupam aqui.
+# Por isso lê as constantes de Sim diretamente, e não algum estado do mundo.
+func _build_stairs() -> void:
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.42, 0.34, 0.24)
+	mat.roughness = 0.85
+
+	# destaca o primeiro degrau: é onde pisar leva pra cima
+	var first_mat := StandardMaterial3D.new()
+	first_mat.albedo_color = Color(0.56, 0.46, 0.30)
+	first_mat.roughness = 0.85
+
+	var steps := 10
+	var step_d: float = Sim.STAIR_D / float(steps)
+	var step_h: float = Sim.FLOOR_HEIGHT / float(steps)
+
+	for i in steps:
+		# cada degrau é um bloco cheio até o chão: evita ver por baixo
+		var height: float = step_h * (i + 1)
+
+		var mesh := BoxMesh.new()
+		mesh.size = Vector3(Sim.STAIR_W, height, step_d)
+
+		var node := MeshInstance3D.new()
+		node.mesh = mesh
+		node.material_override = first_mat if i == 0 else mat
+		node.position = Vector3(
+			Sim.STAIR_X + Sim.STAIR_W * 0.5,
+			height * 0.5,
+			Sim.STAIR_Z + step_d * (i + 0.5)
+		)
+		_level_root(0).add_child(node)
+
+	# corrimão dos dois lados, subindo junto com os degraus — bate com a
+	# colisão física (WorldState._stair_rail_blocked), que também barra os
+	# dois lados: só entra pelo primeiro degrau, só sai pelo último.
+	for i in steps:
+		var height: float = step_h * (i + 1)
+		for edge_x in [Sim.STAIR_X + 0.06, Sim.STAIR_X + Sim.STAIR_W - 0.06]:
+			var rail := MeshInstance3D.new()
+			var rm := BoxMesh.new()
+			rm.size = Vector3(0.07, 0.07, step_d)
+			rail.mesh = rm
+			rail.material_override = mat
+			rail.position = Vector3(
+				edge_x,
+				height + 0.75,
+				Sim.STAIR_Z + step_d * (i + 0.5)
+			)
+			_level_root(0).add_child(rail)
+
+
+# Escada de DESCIDA pro subsolo — mesma ideia de _build_stairs(), só que os
+# degraus afundam (altura negativa) em vez de subir. NÃO é filha de
+# _level_root(0): essa escada precisa continuar visível mesmo quando o
+# jogador já está embaixo (_update_underground_visibility esconde o andar 0
+# inteiro nesse caso, e a escada é a única coisa "do térreo" que ainda faz
+# sentido ver de dentro do porão — é por ela que se volta a subir). Por isso
+# ganha uma raiz própria, sempre visível, plantada na origem (nível 0 já
+# fica em y=0 mesmo).
+func _build_basement_stairs() -> void:
+	_basement_stairs_root = Node3D.new()
+	_basement_stairs_root.name = "BasementStairs"
+	add_child(_basement_stairs_root)
+
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.30, 0.24, 0.18)
+	mat.roughness = 0.85
+
+	var first_mat := StandardMaterial3D.new()
+	first_mat.albedo_color = Color(0.40, 0.32, 0.22)
+	first_mat.roughness = 0.85
+
+	var steps := 8
+	var step_d: float = Sim.BASEMENT_STAIR_D / float(steps)
+	var step_h: float = Sim.FLOOR_HEIGHT / float(steps)
+
+	# Cada degrau é só a FATIA dele (do próprio topo até o próprio fundo),
+	# não um pilar acumulado até o térreo — a escada de SUBIDA pode fazer
+	# isso porque o pilar cheio fica lá em cima, dentro do vão; aqui embaixo
+	# o cômodo é pequeno, e o último degrau (o mais fundo) viraria um bloco
+	# sólido do chão ao teto bem no meio da sala. Fatias contíguas (o fundo
+	# de uma é o topo da próxima) fecham a visão por baixo igual, sem esse
+	# bloco gigante.
+	for i in steps:
+		var top: float = -step_h * i
+		var bottom: float = -step_h * (i + 1)
+
+		var mesh := BoxMesh.new()
+		mesh.size = Vector3(Sim.BASEMENT_STAIR_W, top - bottom, step_d)
+
+		var node := MeshInstance3D.new()
+		node.mesh = mesh
+		node.material_override = first_mat if i == 0 else mat
+		node.position = Vector3(
+			Sim.BASEMENT_STAIR_X + Sim.BASEMENT_STAIR_W * 0.5,
+			(top + bottom) * 0.5,
+			Sim.BASEMENT_STAIR_Z + step_d * (i + 0.5)
+		)
+		_basement_stairs_root.add_child(node)
+
+	for i in steps:
+		var depth: float = step_h * (i + 1)
+		for edge_x in [Sim.BASEMENT_STAIR_X + 0.06,
+				Sim.BASEMENT_STAIR_X + Sim.BASEMENT_STAIR_W - 0.06]:
+			var rail := MeshInstance3D.new()
+			var rm := BoxMesh.new()
+			rm.size = Vector3(0.07, 0.07, step_d)
+			rail.mesh = rm
+			rail.material_override = mat
+			rail.position = Vector3(
+				edge_x,
+				-depth + 0.75,
+				Sim.BASEMENT_STAIR_Z + step_d * (i + 0.5)
+			)
+			_basement_stairs_root.add_child(rail)
+
+
+# Telhado de duas águas cobrindo a casa inteira — um PrismMesh só, cume ao
+# longo do eixo mais comprido (leste-oeste). Fica acima dos DOIS andares,
+# então não é filho de _level_root nenhum: é um nó independente, cuja
+# transparência _update_occluders() controla no final (junto do que as
+# paredes decidiram).
+func _build_roof() -> void:
+	_roof_mat = StandardMaterial3D.new()
+	_roof_mat.albedo_color = Color(0.45, 0.22, 0.18)
+	_roof_mat.roughness = 0.9
+
+	var mesh := PrismMesh.new()
+	# local: x = profundidade (norte-sul), y = altura, z = cume (leste-oeste)
+	mesh.size = Vector3(
+		(HOUSE_HALF_Z + ROOF_OVERHANG) * 2.0,
+		ROOF_HEIGHT,
+		(HOUSE_HALF_X + ROOF_OVERHANG) * 2.0
+	)
+	mesh.left_to_right = 0.5    # cume centralizado — telhado simétrico
+
+	_roof = MeshInstance3D.new()
+	_roof.mesh = mesh
+	_roof.material_override = _roof_mat
+	_roof.rotation.y = deg_to_rad(90.0)
+	# a BASE do prisma (onde ele encontra a parede) fica no topo do 2º andar.
+	# O nível 1 já começa em Sim.FLOOR_HEIGHT (é lá que o _level_root(1)
+	# senta). A origem do mesh é o CENTRO, por isso soma metade da altura.
+	_roof.position = Vector3(
+		0, Sim.FLOOR_HEIGHT + WALL_HEIGHT + ROOF_HEIGHT * 0.5, 0)
+	add_child(_roof)
 
 
 func _build_items() -> void:
-	var container := Node3D.new()
-	container.name = "Items"
-	add_child(container)
 
 	for it in GameServer.state.items:
 		var mesh := BoxMesh.new()
@@ -492,7 +913,7 @@ func _build_items() -> void:
 		node.mesh = mesh
 		node.material_override = mat
 		node.position = Vector3(it.x, 0.14, it.z)
-		container.add_child(node)
+		_level_root(it.level).add_child(node)
 		_item_nodes.append(node)
 
 
@@ -502,6 +923,7 @@ func _build_aliens() -> void:
 	var container := Node3D.new()
 	container.name = "Aliens"
 	add_child(container)
+	_aliens_root = container
 
 	for _a in GameServer.state.aliens:
 		var root := Node3D.new()
@@ -560,6 +982,8 @@ func _build_aliens() -> void:
 			root.add_child(eye)
 			eyes.append(eye)
 
+		# raiz da cena, não _level_root: o alien agora pode estar em qualquer
+		# altura (escada), então a altura vem de a.height, não do parent
 		container.add_child(root)
 		_alien_nodes.append(root)
 		_alien_body_mats.append(body_mat)
@@ -1007,7 +1431,9 @@ func _process(delta: float) -> void:
 		GameServer.submit(Sim.ToggleSleepCommand.new())
 
 	if Input.is_action_just_pressed("pickup"):
-		GameServer.submit(Sim.PickUpCommand.new())
+		# "E" agora é um botão só pra duas coisas — o Sim decide qual
+		# (porta/janela ao alcance tem prioridade sobre pegar item)
+		GameServer.submit(Sim.InteractCommand.new())
 
 	if Input.is_action_just_pressed("jump"):
 		GameServer.submit(Sim.JumpCommand.new())
@@ -1029,23 +1455,36 @@ func _process(delta: float) -> void:
 	var ix: float = lerpf(GameServer.prev_x, p.x, t)
 	var iz: float = lerpf(GameServer.prev_z, p.z, t)
 	if p.alive:
-		# jump_height vem da simulação (0..1) e vira arco visual
-		var y: float = p.jump_height * Sim.JUMP_HEIGHT
+		# jump_height vem da simulação (0..1) e vira arco visual; a altura de
+		# verdade (escada, contínua) já vem interpolada pelo tick igual x/z
+		var ih: float = lerpf(GameServer.prev_height, p.height, t)
+		var y: float = ih + p.jump_height * Sim.JUMP_HEIGHT
 		_player_mesh.position = Vector3(ix, y, iz)
 
 		# sentado: encolhe o corpo, sem trocar de modelo
 		var sit_w: float = 1.0 - exp(-10.0 * delta)
 		var target_scale: float = 0.62 if p.sitting else 1.0
 		_player_mesh.scale.y = lerpf(_player_mesh.scale.y, target_scale, sit_w)
+
+		# caído (queda machucada): tomba igual ao cadáver, mas RECUPERA quando
+		# levanta (Sim.MoveCommand limpa knocked_down assim que você anda de
+		# novo) — por isso mira em 0.30/reto, não só numa direção como a morte.
+		var fall_w: float = 1.0 - exp(-6.0 * delta)
+		var target_y: float = 0.30 if p.knocked_down else y
+		_player_mesh.position.y = lerpf(_player_mesh.position.y, target_y, fall_w)
 	else:
 		_player_mesh.position.x = ix
 		_player_mesh.position.z = iz
+		_player_mesh.position.y = p.height
 
 	if p.alive:
 		var weight: float = 1.0 - exp(-TURN_SHARPNESS * delta)
 		_player_mesh.rotation.y = lerp_angle(_player_mesh.rotation.y, p.facing, weight)
 		_player_mesh.rotation.x = 0.0
-		_player_mesh.rotation.z = 0.0
+
+		var fall_rot_w: float = 1.0 - exp(-6.0 * delta)
+		var target_z: float = deg_to_rad(-84.0) if p.knocked_down else 0.0
+		_player_mesh.rotation.z = lerpf(_player_mesh.rotation.z, target_z, fall_rot_w)
 	else:
 		# tomba de lado e afunda um pouco: o corpo cai no chão
 		var dw: float = 1.0 - exp(-5.0 * delta)
@@ -1071,7 +1510,9 @@ func _process(delta: float) -> void:
 	_consume_events(s)
 	_update_blood(p, delta)
 	_update_ghost(s, p)
-	_update_wall_fade(s, p, ix, iz, delta)
+	_update_occluders(s, p, ix, iz, delta)
+	_update_openings(s, p, delta)
+	_update_underground_visibility(p)
 	_sync_items()
 	_sync_structures(delta)
 	_sync_aliens(t, delta)
@@ -1135,7 +1576,7 @@ func _sync_aliens(t: float, delta: float) -> void:
 		# reaparece, está no lugar certo, não no último ponto visto
 		node.position = Vector3(
 			lerpf(a.prev_x, a.x, t),
-			0.0,
+			lerpf(a.prev_height, a.height, t),
 			lerpf(a.prev_z, a.z, t)
 		)
 		if a.alive:
@@ -1150,8 +1591,10 @@ func _sync_aliens(t: float, delta: float) -> void:
 			gm.emission_energy_multiplier = 0.0
 
 		# --- campo de visão ---
+		# altura em vez de level: na escada, andares diferentes ainda podem
+		# estar perto o bastante pra se enxergar (Sim.VERTICAL_REACH)
 		var mem: float = _alien_memory[i]
-		if s.can_see(p, a.x, a.z):
+		if absf(a.height - p.height) <= Sim.VERTICAL_REACH and s.can_see(p, a.x, a.z):
 			mem = SIGHT_MEMORY
 		else:
 			mem = maxf(0.0, mem - delta)
@@ -1237,23 +1680,30 @@ func _set_transparency(mat: StandardMaterial3D, alpha: float) -> void:
 		mat.transparency = want
 
 
-# Distância até a ENTRADA na caixa desta parede, seguindo um raio de direção
-# unitária. Devolve -1.0 se não há interseção dentro de max_dist.
+# Distância até a ENTRADA na caixa deste occlusor (parede, laje ou telhado),
+# seguindo um raio de direção unitária que parte da altura DE VERDADE do
+# jogador (p_height — não é sempre 0: no 2º andar ou na escada é > 0).
+# Devolve -1.0 se não há interseção.
+#
+# Generaliza o antigo _wall_hit_dist, que assumia raio saindo do chão — isso
+# bastava quando só existia um andar, mas com o jogador podendo estar em
+# QUALQUER altura, uma parede do térreo (base=0, topo=WALL_HEIGHT) não pode
+# mais esconder alguém que já está mais alto que o topo dela (2º andar), e
+# uma parede/laje do 2º andar (base=FLOOR_HEIGHT) só passa a esconder depois
+# que o raio, subindo, alcança essa altura — por isso o teste tem base E
+# topo, não só um "max_dist" a partir do chão.
 #
 # Precisa devolver a DISTÂNCIA, não apenas sim/não, por dois motivos:
-#   1. altura — com pitch de 45 graus o raio sobe 1m por metro horizontal,
-#      então uma parede de altura h só esconde algo dentro de h metros
-#   2. só o occlusor MAIS PRÓXIMO deve desvanecer (ver _update_wall_fade)
-func _wall_hit_dist(x1: float, z1: float, dx: float, dz: float,
-		max_dist: float, wall) -> float:
-
-	var minx: float = wall.x
-	var maxx: float = wall.x + wall.w
-	var minz: float = wall.z
-	var maxz: float = wall.z + wall.d
+#   1. só o occlusor MAIS PRÓXIMO deve desvanecer (ver _update_occluders)
+#   2. permite achar onde a faixa de altura do occlusor cruza o raio
+func _occluder_hit_dist(x1: float, z1: float, dx: float, dz: float,
+		p_height: float, minx: float, maxx: float, minz: float, maxz: float,
+		base: float, top: float) -> float:
+	if top <= p_height:
+		return -1.0    # a faixa inteira já ficou abaixo da altura atual
 
 	var t0 := 0.0
-	var t1 := max_dist
+	var t1 := 1e9
 
 	if absf(dx) < 0.00001:
 		if x1 < minx or x1 > maxx:
@@ -1277,6 +1727,15 @@ func _wall_hit_dist(x1: float, z1: float, dx: float, dz: float,
 		if t0 > t1:
 			return -1.0
 
+	# com pitch de 45 graus o raio sobe 1m por metro horizontal
+	var rise: float = tan(CAMERA_PITCH)
+	var d0: float = maxf(0.0, (base - p_height) / rise)
+	var d1: float = (top - p_height) / rise
+	t0 = maxf(t0, d0)
+	t1 = minf(t1, d1)
+	if t0 > t1:
+		return -1.0
+
 	return t0
 
 
@@ -1285,40 +1744,96 @@ func _wall_height_of(wall) -> float:
 	return 0.75 if wall.low else WALL_HEIGHT
 
 
-# Desvanece paredes que atrapalham. Puramente visual — a simulação continua
-# tratando toda parede como sólida, então esconder-se atrás dela ainda
-# funciona (o alien não te vê, você só passa a se ver).
+# De que LADO da casa esta parede é — norte/sul/leste/oeste, pelo lado maior
+# do retângulo e por qual metade do perímetro ela ocupa. Não é dado de
+# simulação (o Sim não tem "lado", só x/z/w/d), é puramente pra agrupar o
+# desvanecimento: paredes do mesmo lado, de QUALQUER andar, desvanecem juntas
+# como se fossem uma peça só (ver _update_occluders).
+func _wall_side(wall) -> String:
+	if wall.w >= wall.d:
+		return "north" if wall.z + wall.d * 0.5 < 0.0 else "south"
+	return "west" if wall.x + wall.w * 0.5 < 0.0 else "east"
+
+
+# Desvanece o que atrapalha — paredes e lajes (o piso do 2º andar, visto
+# de baixo/de fora). Puramente visual — a simulação continua tratando tudo
+# como sólido, então esconder-se atrás ainda funciona (o alien não te vê,
+# você só passa a se ver).
 #
 # Dois casos, com transparências diferentes:
-#   1. parede entre a CÂMERA e você  -> quase invisível, ver o corpo é essencial
-#   2. parede que esconde algo que você OLHA -> bem transparente
+#   1. occlusor entre a CÂMERA e você  -> quase invisível, ver o corpo é essencial
+#   2. occlusor que esconde algo que você OLHA -> bem transparente
 #
 # No caso 2 apenas o occlusor MAIS PRÓXIMO desvanece: um raio até a câmera pode
 # atravessar duas paredes seguidas, e apagar as duas revelaria o interior.
-# No caso 1 valem todas — revelar meio corpo não resolve nada.
-func _update_wall_fade(s, p, px: float, pz: float, delta: float) -> void:
+# No caso 1 valem todos — revelar meio corpo não resolve nada.
+#
+# PAREDES desvanecem agrupadas por LADO (_wall_side), não peça por peça:
+# térreo + 2º andar do mesmo lado formam uma unidade só, igual à laje já
+# fazia por baixo do vão da escada. Olhar por trás da casa revela o lado de
+# trás inteiro (os dois andares), não só o pedacinho exato que o raio cruzou.
+#
+# O teste usa a altura DE VERDADE do jogador (p.height — pode ser > 0 no
+# 2º andar ou na escada) como origem do raio, não mais sempre o chão. É por
+# isso que uma parede do térreo não esconde mais quem já está no 2º andar
+# (ela termina bem abaixo), e a laje/parede de cima só esconde a partir de
+# onde o raio, subindo, alcança aquela altura.
+func _update_occluders(s, p, px: float, pz: float, delta: float) -> void:
 	var walls = s.walls
+	var slabs = s.slabs
 
 	# direção horizontal do jogador PARA a câmera, unitária
 	var to_cam := Vector2(_camera_offset.x, _camera_offset.z).normalized()
 
-	# com pitch de 45 graus o raio sobe 1m por metro horizontal
+	# Dentro do térreo, olhando pra cima, as paredes do 2º andar não podem
+	# aparecer NUNCA — nem "quase invisível" pelo desvanecimento normal, tem
+	# que ser um corte seco. Fora de casa ou já lá em cima, aparecem normal.
+	var inside_ground_floor: bool = _inside_ground_floor(p)
+
+	# usado só pelas copas (mais abaixo) — paredes/lajes calculam por dentro
+	# de _occluder_hit_dist agora, mas a árvore ainda faz o teste por círculo
+	# aqui mesmo, então precisa da constante.
 	var rise: float = tan(CAMERA_PITCH)
 
-	var fade_occlude := {}
-	var fade_view := {}
+	# Paredes agrupadas por LADO (norte/sul/leste/oeste), não por peça —
+	# mesma ideia da laje: se QUALQUER peça daquele lado (de qualquer andar)
+	# esconde, o lado inteiro desvanece junto, como se fosse uma coisa só.
+	# É assim que "olhar por trás da casa" revela térreo E 2º andar daquele
+	# lado ao mesmo tempo, em vez de só a peça exata que o raio cruzou.
+	var wall_occlude := {}
+	var wall_view := {}
 
-	# --- 1. paredes que escondem o personagem ---
+	# As lajes são VÁRIOS retângulos só por causa do vão da escada, mas
+	# visualmente são uma coisa só (o "piso"/telhado do 2º andar). Por isso
+	# não indexam por pedaço como as paredes — um grupo só de flags: se
+	# QUALQUER pedaço esconde, todos desvanecem juntos, senão ficaria um
+	# retalho aparecendo/sumindo pedaço por pedaço.
+	var slab_group_occlude := false
+	var slab_group_view := false
+
+	# --- 1. o que esconde o personagem ---
 	for i in mini(_wall_nodes.size(), walls.size()):
 		var wall = walls[i]
 		if wall.low:
 			continue
-		var limit: float = _wall_height_of(wall) / rise
-		var d: float = _wall_hit_dist(px, pz, to_cam.x, to_cam.y, limit, wall)
+		var base: float = wall.level * Sim.FLOOR_HEIGHT
+		var top: float = base + _wall_height_of(wall)
+		var d: float = _occluder_hit_dist(px, pz, to_cam.x, to_cam.y, p.height,
+			wall.x, wall.x + wall.w, wall.z, wall.z + wall.d, base, top)
 		if d >= 0.0:
-			fade_occlude[i] = true
+			wall_occlude[_wall_side(wall)] = true
 
-	# --- 2. paredes que escondem algo no campo de visão ---
+	for i in mini(_slab_nodes.size(), slabs.size()):
+		var sl = slabs[i]
+		var base: float = sl.level * Sim.FLOOR_HEIGHT - 0.24
+		var top: float = sl.level * Sim.FLOOR_HEIGHT
+		var d: float = _occluder_hit_dist(px, pz, to_cam.x, to_cam.y, p.height,
+			sl.x, sl.x + sl.w, sl.z, sl.z + sl.d, base, top)
+		if d >= 0.0:
+			slab_group_occlude = true
+			break
+
+	# --- 2. o que esconde algo no campo de visão ---
 	var yaw: float = _player_mesh.rotation.y
 	var forward := Vector2(-sin(yaw), -cos(yaw))
 	var sight: Vector2 = s.sight(p)
@@ -1336,32 +1851,62 @@ func _update_wall_fade(s, p, px: float, pz: float, delta: float) -> void:
 
 			# Se o ponto também está atrás de obstáculo para o JOGADOR, ele não
 			# vê nada lá — não há o que revelar, e o resto do raio está igual.
-			if s.line_blocked(px, pz, sx, sz):
+			if s.line_blocked(px, pz, sx, sz, p.level):
 				break
 
 			var best := -1
 			var best_d := 1e9
-
 			for i in mini(_wall_nodes.size(), walls.size()):
 				var wall = walls[i]
 				if wall.low:
 					continue
-				var limit: float = _wall_height_of(wall) / rise
-				var d: float = _wall_hit_dist(sx, sz, to_cam.x, to_cam.y,
-					limit, wall)
+				var base: float = wall.level * Sim.FLOOR_HEIGHT
+				var top: float = base + _wall_height_of(wall)
+				var d: float = _occluder_hit_dist(sx, sz, to_cam.x, to_cam.y,
+					p.height, wall.x, wall.x + wall.w, wall.z, wall.z + wall.d,
+					base, top)
 				if d >= 0.0 and d < best_d:
 					best_d = d
 					best = i
-
+			# ainda é "só o mais próximo" entre PEÇAS (senão revelaria o
+			# interior atravessando duas paredes) — mas o que desvanece é
+			# o LADO da peça mais próxima, não só ela.
 			if best >= 0:
-				fade_view[best] = true
+				wall_view[_wall_side(walls[best])] = true
+
+			if not slab_group_view:
+				for i in mini(_slab_nodes.size(), slabs.size()):
+					var sl = slabs[i]
+					var base: float = sl.level * Sim.FLOOR_HEIGHT - 0.24
+					var top: float = sl.level * Sim.FLOOR_HEIGHT
+					var d: float = _occluder_hit_dist(sx, sz, to_cam.x, to_cam.y,
+						p.height, sl.x, sl.x + sl.w, sl.z, sl.z + sl.d, base, top)
+					if d >= 0.0:
+						slab_group_view = true
+						break
 
 	# --- aplica nas paredes ---
 	for i in _wall_nodes.size():
+		var node: MeshInstance3D = _wall_nodes[i]
+
+		# corte seco pras paredes do 2º andar vistas de dentro do térreo —
+		# isto vem ANTES do desvanecimento normal, e o ignora por completo
+		if _wall_levels[i] > 0 and inside_ground_floor:
+			node.visible = false
+			continue
+		# mesma ideia, espelhada: paredes do SUBSOLO não podem aparecer pra
+		# quem não está lá dentro (não existe "meio visível" pra um cômodo
+		# que devia estar em blackout total até você entrar nele)
+		if _wall_levels[i] < 0 and not _player_underground(p):
+			node.visible = false
+			continue
+		node.visible = true
+
+		var side: String = _wall_side(walls[i])
 		var target := 1.0
-		if fade_occlude.has(i):
+		if wall_occlude.has(side):
 			target = WALL_FADE_OCCLUDE
-		elif fade_view.has(i):
+		elif wall_view.has(side):
 			target = WALL_FADE_VIEW
 
 		var w: float = 1.0 - exp(-WALL_FADE_SPEED * delta)
@@ -1375,11 +1920,59 @@ func _update_wall_fade(s, p, px: float, pz: float, delta: float) -> void:
 		_set_transparency(mat, alpha)
 
 		# Parede quase invisível que continua projetando sombra se denuncia.
-		var node: MeshInstance3D = _wall_nodes[i]
 		if alpha < 0.55:
 			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		else:
 			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+
+	# --- aplica nas lajes (o "piso" visto de baixo/de fora) ---
+	# MESMO alvo pra todos os pedaços (ver nota lá em cima) — desvanecem
+	# juntos, como se fossem um objeto só.
+	var slab_target := 1.0
+	if slab_group_occlude:
+		slab_target = WALL_FADE_OCCLUDE
+	elif slab_group_view:
+		slab_target = WALL_FADE_VIEW
+
+	for i in _slab_nodes.size():
+		var w: float = 1.0 - exp(-WALL_FADE_SPEED * delta)
+		var alpha: float = lerpf(_slab_alpha[i], slab_target, w)
+		_slab_alpha[i] = alpha
+
+		var mat: StandardMaterial3D = _slab_mats[i]
+		var c: Color = mat.albedo_color
+		c.a = alpha
+		mat.albedo_color = c
+		_set_transparency(mat, alpha)
+
+		var node: MeshInstance3D = _slab_nodes[i]
+		if alpha < 0.55:
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		else:
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+
+	# --- telhado: some de vez lá dentro; do lado de fora, SEGUE as paredes ---
+	# Sem teste de oclusão próprio — se qualquer lado de parede está
+	# desvanecendo (occlude ou view), o telhado inteiro acompanha o mais
+	# forte dos dois. É o pedido: telhado se comporta como parte da mesma
+	# unidade que as paredes, não como algo à parte.
+	var roof_target: float
+	if absf(p.x) < HOUSE_HALF_X and absf(p.z) < HOUSE_HALF_Z:
+		roof_target = 0.0
+	elif not wall_occlude.is_empty():
+		roof_target = WALL_FADE_OCCLUDE
+	elif not wall_view.is_empty():
+		roof_target = WALL_FADE_VIEW
+	else:
+		roof_target = 1.0
+
+	var rw: float = 1.0 - exp(-ROOF_FADE * delta)
+	_roof_alpha = lerpf(_roof_alpha, roof_target, rw)
+	_roof.visible = _roof_alpha > 0.01
+	var rc: Color = _roof_mat.albedo_color
+	rc.a = _roof_alpha
+	_roof_mat.albedo_color = rc
+	_set_transparency(_roof_mat, _roof_alpha)
 
 	# --- copas que escondem o personagem ---
 	# Mesma regra das paredes. Teste por CÍRCULO, usando o raio da copa (é ela
@@ -1439,7 +2032,7 @@ func _sync_structures(delta: float) -> void:
 func _spawn_structure_node(st) -> void:
 	var root := Node3D.new()
 	root.position = Vector3(st.x, 0.0, st.z)
-	add_child(root)
+	_level_root(st.level).add_child(root)
 
 	if st.kind == "fogueira":
 		# pedras em círculo
@@ -1507,9 +2100,11 @@ func _spawn_structure_node(st) -> void:
 
 func _sync_items() -> void:
 	var items = GameServer.state.items
+	var level: int = GameServer.state.player.level
 	for i in _item_nodes.size():
 		var it = items[i]
 		var node: MeshInstance3D = _item_nodes[i]
-		node.visible = not it.taken
-		if not it.taken:
+		# item de outro andar não aparece: brilha no escuro e confundiria
+		node.visible = (not it.taken) and it.level == level
+		if node.visible:
 			node.position = Vector3(it.x, 0.14, it.z)

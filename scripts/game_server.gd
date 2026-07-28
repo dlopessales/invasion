@@ -11,12 +11,13 @@ extends Node
 const TICK_INTERVAL := 0.1      # 10 ticks por segundo
 const SLEEP_TIME_SCALE := 25    # dormindo, o tempo corre 25x mais rápido
 
-# Estado padrão já com cenário, pra rodar a main.tscn direto em teste.
-var state := Sim.make_world(Sim.SurvivorConfig.new())
+# Estado padrão já com cenário, pra rodar a main.tscn direto.
+var state := Sim.make_world()
 
 # Posição no tick anterior — o cliente usa pra interpolar e não dar saltos.
 var prev_x := 0.0
 var prev_z := 0.0
+var prev_height := 0.0
 
 var _pending: Array = []
 var _accumulator := 0.0
@@ -24,15 +25,6 @@ var _accumulator := 0.0
 
 func _ready() -> void:
 	print("GameServer pronto.")
-
-
-# Chamado pela tela de criação de personagem.
-func start_world(config: Sim.SurvivorConfig) -> void:
-	state = Sim.make_world(config)
-	prev_x = state.player.x
-	prev_z = state.player.z
-	print("Mundo iniciado para: ", state.player.display_name,
-		" | traços: ", config.traits)
 
 
 # Porta única de entrada pra alterar o mundo.
@@ -62,6 +54,7 @@ func _tick() -> void:
 	# guarda a posição ANTES de aplicar comandos (senão a interpolação trava)
 	prev_x = state.player.x
 	prev_z = state.player.z
+	prev_height = state.player.height
 
 	while not _pending.is_empty():
 		_pending.pop_front().apply(state)

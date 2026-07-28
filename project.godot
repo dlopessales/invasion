@@ -10,8 +10,8 @@ config_version=5
 
 [application]
 
-config/name="Last Invasion"
-run/main_scene="uid://pm185jswyiay"
+config/name="Invasion"
+run/main_scene="uid://blw6506bsycs"
 config/features=PackedStringArray("4.6", "Forward Plus")
 config/icon="res://icon.svg"
 
